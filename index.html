@@ -63,12 +63,26 @@
       const [cancelModalBooking, setCancelModalBooking] = useState(null);
       const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
       const [authModalMode, setAuthModalMode] = useState(null); // null | 'login' | 'signup' | 'onboarding'
+      const [isPasswordRecoveryOpen, setIsPasswordRecoveryOpen] = useState(false);
+      const [statusNotice, setStatusNotice] = useState('');
       const [termsPreviewOpen, setTermsPreviewOpen] = useState(false);
       const isSigningUpRef = useRef(false);
+      const isPasswordRecoveryRef = useRef(false);
 
       // --- LFG FILTERS ---
       const [lfgFilterNight, setLfgFilterNight] = useState('ALL');
       const [lfgFilterSystem, setLfgFilterSystem] = useState('ALL');
+
+      // Helper: Show temporary confirmation banner
+      const showStatusNotice = (message) => {
+        setStatusNotice(message);
+      };
+
+      useEffect(() => {
+        if (!statusNotice) return;
+        const timer = setTimeout(() => setStatusNotice(''), 7000);
+        return () => clearTimeout(timer);
+      }, [statusNotice]);
 
       // Helper: Dispatch local notification pill
       const pushNotification = (type, target, text) => {
@@ -95,14 +109,25 @@
           if (session?.user) syncCurrentProfile(session.user);
         });
 
-        const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+        const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
           setSession(session);
+          if (event === 'PASSWORD_RECOVERY') {
+            isPasswordRecoveryRef.current = true;
+            setAuthModalMode(null);
+            setIsPasswordRecoveryOpen(true);
+            if (session?.user) {
+              syncCurrentProfile(session.user, { suppressOnboarding: true });
+            }
+            return;
+          }
           if (session?.user) {
             if (!isSigningUpRef.current) {
               syncCurrentProfile(session.user);
             }
           } else {
             setCurrentUser(null);
+            isPasswordRecoveryRef.current = false;
+            setIsPasswordRecoveryOpen(false);
             setAuthModalMode(prev => (prev === 'onboarding' ? null : prev));
           }
         });
@@ -110,7 +135,7 @@
         return () => subscription.unsubscribe();
       }, []);
 
-      const syncCurrentProfile = async (user) => {
+      const syncCurrentProfile = async (user, { suppressOnboarding = false } = {}) => {
         const { data } = await supabase
           .from('profiles')
           .select('*')
@@ -122,7 +147,9 @@
           setAuthModalMode(null);
         } else {
           setCurrentUser(null);
-          setAuthModalMode('onboarding');
+          if (!suppressOnboarding && !isPasswordRecoveryRef.current) {
+            setAuthModalMode('onboarding');
+          }
         }
       };
 
@@ -629,6 +656,26 @@
               )}
             </div>
           </header>
+
+          {/* CONFIRMATION NOTICE BANNER */}
+          {statusNotice && (
+            <div className="bg-emerald-950/80 border-b border-emerald-500/40 px-4 py-3">
+              <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
+                <div className="text-xs sm:text-sm font-semibold text-emerald-200 flex items-center gap-2">
+                  <span>✓</span>
+                  <span>{statusNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStatusNotice('')}
+                  aria-label="Dismiss notice"
+                  className="text-xs text-emerald-300 hover:text-white font-bold px-2 py-0.5 rounded"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* INCOMING CHALLENGE BANNER */}
           {myIncomingChallenges.length > 0 && (
@@ -1191,6 +1238,31 @@
             />
           )}
 
+          {/* 7D. SET NEW PASSWORD MODAL (SUPABASE PASSWORD_RECOVERY EVENT) */}
+          {isPasswordRecoveryOpen && (
+            <SetNewPasswordModal
+              onClose={() => {
+                isPasswordRecoveryRef.current = false;
+                setIsPasswordRecoveryOpen(false);
+                if (session?.user && !currentUser) {
+                  syncCurrentProfile(session.user);
+                }
+              }}
+              onSuccess={() => {
+                isPasswordRecoveryRef.current = false;
+                setIsPasswordRecoveryOpen(false);
+                if (window.location.hash && window.location.hash.includes('type=recovery')) {
+                  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+                }
+                showStatusNotice('Your password has been updated!');
+                pushNotification('quiet', 'Account Security', 'Your password has been updated!');
+                if (session?.user) {
+                  syncCurrentProfile(session.user);
+                }
+              }}
+            />
+          )}
+
           {/* 8. TERMS MODAL */}
           {termsPreviewOpen && (
             <TermsAndConditionsModal onClose={() => setTermsPreviewOpen(false)} />
@@ -1609,9 +1681,11 @@
     function LoginModal({ onClose, onSwitchToSignUp, onLoginSuccess }) {
       const [email, setEmail] = useState('');
       const [password, setPassword] = useState('');
+      const [isResetView, setIsResetView] = useState(false);
       const [submitting, setSubmitting] = useState(false);
       const [discordLoading, setDiscordLoading] = useState(false);
       const [errorMsg, setErrorMsg] = useState('');
+      const [resetSuccessMsg, setResetSuccessMsg] = useState('');
 
       const handleDiscordLogin = async () => {
         setErrorMsg('');
@@ -1651,14 +1725,254 @@
         }
       };
 
+      const handleOpenResetView = () => {
+        setErrorMsg('');
+        setResetSuccessMsg('');
+        setIsResetView(true);
+      };
+
+      const handleBackToLogin = () => {
+        setErrorMsg('');
+        setResetSuccessMsg('');
+        setIsResetView(false);
+      };
+
+      const handleSendResetLink = async (e) => {
+        e.preventDefault();
+        setErrorMsg('');
+        setResetSuccessMsg('');
+        const trimmedEmail = email.trim();
+        if (!trimmedEmail) {
+          setErrorMsg('Please enter your email address first so we can send you a password reset link.');
+          return;
+        }
+
+        setSubmitting(true);
+        const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
+          redirectTo: window.location.origin
+        });
+        setSubmitting(false);
+
+        if (error) {
+          setErrorMsg(error.message);
+          return;
+        }
+
+        setResetSuccessMsg('Password reset link sent! Check your email inbox and click the link to set a new password.');
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl relative">
+            <button onClick={onClose} aria-label="Close" className="absolute top-5 right-5 text-slate-400 hover:text-white text-sm">✕</button>
+
+            {isResetView ? (
+              <div className="space-y-4">
+                <div className="border-b border-slate-800 pb-3">
+                  <h3 className="text-xl font-bold text-white">Reset Your Password</h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Enter the email address for your account and we&apos;ll send you a password reset link.
+                  </p>
+                </div>
+
+                {errorMsg && (
+                  <div className="bg-rose-950/60 border border-rose-700/60 text-rose-200 rounded-xl px-3.5 py-2.5 text-xs">
+                    {errorMsg}
+                  </div>
+                )}
+
+                {resetSuccessMsg ? (
+                  <div className="space-y-4">
+                    <div className="bg-emerald-950/60 border border-emerald-600/50 text-emerald-200 rounded-xl p-4 text-xs leading-relaxed">
+                      {resetSuccessMsg}
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={handleBackToLogin}
+                        className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs transition"
+                      >
+                        Back to Log In
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onClose}
+                        className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition"
+                      >
+                        Done
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <form onSubmit={handleSendResetLink} className="space-y-4 text-xs">
+                    <div>
+                      <label className="block font-bold uppercase text-slate-400 mb-1">Email Address</label>
+                      <input
+                        required
+                        type="email"
+                        autoComplete="email"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="you@example.com"
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition"
+                    >
+                      {submitting ? 'Sending Reset Link...' : 'Send Reset Link'}
+                    </button>
+
+                    <div className="pt-2 border-t border-slate-800 text-center">
+                      <button
+                        type="button"
+                        onClick={handleBackToLogin}
+                        className="text-xs text-slate-400 hover:text-amber-400 font-semibold transition"
+                      >
+                        ← Back to Log In
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="border-b border-slate-800 pb-3">
+                  <h3 className="text-xl font-bold text-white">Member Log In</h3>
+                  <p className="text-xs text-slate-400 mt-1">Welcome back to Herd the Nerds. Sign in to manage tables and challenges.</p>
+                </div>
+
+                {errorMsg && (
+                  <div className="bg-rose-950/60 border border-rose-700/60 text-rose-200 rounded-xl px-3.5 py-2.5 text-xs">
+                    {errorMsg}
+                  </div>
+                )}
+
+                {/* Option A — Continue with Discord */}
+                <button
+                  type="button"
+                  disabled={discordLoading || submitting}
+                  onClick={handleDiscordLogin}
+                  className="w-full py-3 px-4 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] disabled:opacity-60 text-white font-bold text-sm shadow-lg shadow-[#5865F2]/25 transition flex items-center justify-center gap-2.5"
+                >
+                  <DiscordIcon className="w-5 h-5" />
+                  <span>{discordLoading ? 'Redirecting to Discord...' : 'Continue with Discord'}</span>
+                </button>
+
+                <div className="flex items-center gap-3 text-[11px] uppercase tracking-wider text-slate-500 font-bold">
+                  <div className="h-px bg-slate-800 flex-1"></div>
+                  <span>Or log in with email</span>
+                  <div className="h-px bg-slate-800 flex-1"></div>
+                </div>
+
+                {/* Option B — Email & Password */}
+                <form onSubmit={handleEmailLogin} className="space-y-3.5 text-xs">
+                  <div>
+                    <label className="block font-bold uppercase text-slate-400 mb-1">Email Address</label>
+                    <input
+                      required
+                      type="email"
+                      autoComplete="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block font-bold uppercase text-slate-400">Password</label>
+                      <button
+                        type="button"
+                        onClick={handleOpenResetView}
+                        className="text-[11px] text-amber-400 hover:text-amber-300 font-semibold hover:underline transition"
+                      >
+                        Forgotten password?
+                      </button>
+                    </div>
+                    <input
+                      required
+                      type="password"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting || discordLoading}
+                    className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition"
+                  >
+                    {submitting ? 'Logging in...' : 'Log In'}
+                  </button>
+                </form>
+
+                <div className="pt-3 border-t border-slate-800 text-center">
+                  <button
+                    type="button"
+                    onClick={onSwitchToSignUp}
+                    className="text-xs text-slate-400 hover:text-amber-400 transition"
+                  >
+                    New to the club? <span className="text-amber-400 font-bold underline">Sign up here</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // --- COMPONENT: SET NEW PASSWORD MODAL (RECOVERY REDIRECT) ---
+    function SetNewPasswordModal({ onClose, onSuccess }) {
+      const [newPassword, setNewPassword] = useState('');
+      const [confirmPassword, setConfirmPassword] = useState('');
+      const [submitting, setSubmitting] = useState(false);
+      const [errorMsg, setErrorMsg] = useState('');
+
+      const handleSavePassword = async (e) => {
+        e.preventDefault();
+        setErrorMsg('');
+
+        if (newPassword.length < 6) {
+          setErrorMsg('Your new password must be at least 6 characters long.');
+          return;
+        }
+
+        if (newPassword !== confirmPassword) {
+          setErrorMsg('Passwords do not match. Please re-enter them to confirm.');
+          return;
+        }
+
+        setSubmitting(true);
+        const { error } = await supabase.auth.updateUser({ password: newPassword });
+        setSubmitting(false);
+
+        if (error) {
+          setErrorMsg(error.message);
+          return;
+        }
+
+        onSuccess();
+      };
+
       return (
         <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-700/80 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl relative">
             <button onClick={onClose} aria-label="Close" className="absolute top-5 right-5 text-slate-400 hover:text-white text-sm">✕</button>
 
             <div className="border-b border-slate-800 pb-3">
-              <h3 className="text-xl font-bold text-white">Member Log In</h3>
-              <p className="text-xs text-slate-400 mt-1">Welcome back to Herd the Nerds. Sign in to manage tables and challenges.</p>
+              <h3 className="text-xl font-bold text-white">Set New Password</h3>
+              <p className="text-xs text-slate-400 mt-1">
+                Choose a new password for your Herd the Nerds account.
+              </p>
             </div>
 
             {errorMsg && (
@@ -1667,69 +1981,52 @@
               </div>
             )}
 
-            {/* Option A — Continue with Discord */}
-            <button
-              type="button"
-              disabled={discordLoading || submitting}
-              onClick={handleDiscordLogin}
-              className="w-full py-3 px-4 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] disabled:opacity-60 text-white font-bold text-sm shadow-lg shadow-[#5865F2]/25 transition flex items-center justify-center gap-2.5"
-            >
-              <DiscordIcon className="w-5 h-5" />
-              <span>{discordLoading ? 'Redirecting to Discord...' : 'Continue with Discord'}</span>
-            </button>
-
-            <div className="flex items-center gap-3 text-[11px] uppercase tracking-wider text-slate-500 font-bold">
-              <div className="h-px bg-slate-800 flex-1"></div>
-              <span>Or log in with email</span>
-              <div className="h-px bg-slate-800 flex-1"></div>
-            </div>
-
-            {/* Option B — Email & Password */}
-            <form onSubmit={handleEmailLogin} className="space-y-3.5 text-xs">
+            <form onSubmit={handleSavePassword} className="space-y-4 text-xs">
               <div>
-                <label className="block font-bold uppercase text-slate-400 mb-1">Email Address</label>
-                <input
-                  required
-                  type="email"
-                  autoComplete="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.com"
-                  className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold uppercase text-slate-400 mb-1">Password</label>
+                <label className="block font-bold uppercase text-slate-400 mb-1">New Password</label>
                 <input
                   required
                   type="password"
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 6 characters"
                   className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
                 />
               </div>
 
-              <button
-                type="submit"
-                disabled={submitting || discordLoading}
-                className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition"
-              >
-                {submitting ? 'Logging in...' : 'Log In'}
-              </button>
-            </form>
+              <div>
+                <label className="block font-bold uppercase text-slate-400 mb-1">Confirm Password</label>
+                <input
+                  required
+                  type="password"
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter your new password"
+                  className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
+                />
+              </div>
 
-            <div className="pt-3 border-t border-slate-800 text-center">
-              <button
-                type="button"
-                onClick={onSwitchToSignUp}
-                className="text-xs text-slate-400 hover:text-amber-400 transition"
-              >
-                New to the club? <span className="text-amber-400 font-bold underline">Sign up here</span>
-              </button>
-            </div>
+              <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 text-slate-400 hover:text-white font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition"
+                >
+                  {submitting ? 'Saving Password...' : 'Save New Password'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       );
