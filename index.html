@@ -27,6 +27,77 @@
     const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
     const CLUB_ID = "00000000-0000-0000-0000-000000000001";
 
+    // --- DATE HELPERS (UTC-SAFE) ---
+    function getTodayIsoDate() {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, '0');
+      const d = String(now.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+
+    function parseIsoDateUTC(isoStr) {
+      if (!isoStr || typeof isoStr !== 'string') return null;
+      const parts = isoStr.slice(0, 10).split('-').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) return null;
+      return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    }
+
+    function formatIsoDateUTC(date) {
+      const y = date.getUTCFullYear();
+      const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(date.getUTCDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+
+    function formatClubNightLabelUTC(date) {
+      const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      return `${days[date.getUTCDay()]} ${date.getUTCDate()} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+    }
+
+    function getNextFourFortnightlyThursdays(existingNights) {
+      const validDates = (existingNights || [])
+        .map(n => n.event_date)
+        .filter(d => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}/.test(d))
+        .map(d => d.slice(0, 10))
+        .sort();
+
+      let baseDate;
+      let startOffsetDays;
+
+      if (validDates.length > 0) {
+        baseDate = parseIsoDateUTC(validDates[validDates.length - 1]);
+        startOffsetDays = 14;
+      } else {
+        const today = parseIsoDateUTC(getTodayIsoDate());
+        const dayOfWeek = today.getUTCDay();
+        const daysUntilThursday = (4 - dayOfWeek + 7) % 7;
+        baseDate = new Date(today.getTime() + daysUntilThursday * 86400000);
+        startOffsetDays = 0;
+      }
+
+      return [0, 1, 2, 3].map(idx => {
+        const dt = new Date(baseDate.getTime() + (startOffsetDays + idx * 14) * 86400000);
+        return {
+          club_id: CLUB_ID,
+          event_date: formatIsoDateUTC(dt),
+          label: formatClubNightLabelUTC(dt),
+          total_tables: 12,
+          notes: 'Fortnightly Club Night (7:00 PM - 10:30 PM)',
+          status: 'active'
+        };
+      });
+    }
+
+    function formatShortDate(isoTimestamp) {
+      if (!isoTimestamp) return '—';
+      const d = new Date(isoTimestamp);
+      if (isNaN(d.getTime())) return '—';
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      return `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
+    }
+
     function App() {
       // --- AUTH & USER PROFILE ---
       const [session, setSession] = useState(null);
@@ -64,7 +135,9 @@
       const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
       const [authModalMode, setAuthModalMode] = useState(null); // null | 'login' | 'signup' | 'onboarding'
       const [isPasswordRecoveryOpen, setIsPasswordRecoveryOpen] = useState(false);
-      const [statusNotice, setStatusNotice] = useState('');
+      const [statusNotice, setStatusNotice] = useState(null); // { type: 'success' | 'error' | 'info', message: string }
+      const [confirmDialog, setConfirmDialog] = useState(null); // { title, message, confirmLabel, tone, onConfirm }
+      const [showArchivedNights, setShowArchivedNights] = useState(false);
       const [termsPreviewOpen, setTermsPreviewOpen] = useState(false);
       const isSigningUpRef = useRef(false);
       const isPasswordRecoveryRef = useRef(false);
@@ -73,14 +146,14 @@
       const [lfgFilterNight, setLfgFilterNight] = useState('ALL');
       const [lfgFilterSystem, setLfgFilterSystem] = useState('ALL');
 
-      // Helper: Show temporary confirmation banner
-      const showStatusNotice = (message) => {
-        setStatusNotice(message);
+      // Helper: Show temporary confirmation / warning banner
+      const showStatusNotice = (message, type = 'success') => {
+        setStatusNotice({ message, type });
       };
 
       useEffect(() => {
         if (!statusNotice) return;
-        const timer = setTimeout(() => setStatusNotice(''), 7000);
+        const timer = setTimeout(() => setStatusNotice(null), 7000);
         return () => clearTimeout(timer);
       }, [statusNotice]);
 
@@ -165,7 +238,11 @@
 
         if (nightsRes.data && nightsRes.data.length > 0) {
           setClubNights(nightsRes.data);
-          setSelectedNightId(prev => prev || nightsRes.data[0].id);
+          const todayIso = getTodayIsoDate();
+          const nonCancelled = nightsRes.data.filter(n => n.status !== 'cancelled');
+          const upcoming = nonCancelled.filter(n => !n.event_date || n.event_date >= todayIso);
+          const defaultNight = upcoming[0] || nonCancelled[0] || nightsRes.data[0];
+          setSelectedNightId(prev => prev || defaultNight.id);
         }
         if (sysRes.data) setSystems(sysRes.data);
         if (usersRes.data) setUsers(usersRes.data);
@@ -218,9 +295,49 @@
       }, [selectedNightId]);
 
       // Helpers
+      const todayIso = getTodayIsoDate();
       const activeClubNights = useMemo(() => clubNights.filter(n => n.status !== 'cancelled'), [clubNights]);
-      const selectedNight = useMemo(() => activeClubNights.find(n => n.id === selectedNightId) || activeClubNights[0] || clubNights[0], [activeClubNights, clubNights, selectedNightId]);
+      const upcomingClubNights = useMemo(
+        () => activeClubNights.filter(n => !n.event_date || n.event_date >= todayIso),
+        [activeClubNights, todayIso]
+      );
+      const archivedClubNights = useMemo(
+        () => activeClubNights.filter(n => n.event_date && n.event_date < todayIso),
+        [activeClubNights, todayIso]
+      );
+      const adminVisibleNights = useMemo(
+        () => (showArchivedNights ? activeClubNights : upcomingClubNights),
+        [showArchivedNights, activeClubNights, upcomingClubNights]
+      );
+
+      // Keep public lobby synced to upcoming club nights (while Admin Archive mode can view past nights)
+      useEffect(() => {
+        if (activeTab === 'tables' && upcomingClubNights.length > 0) {
+          if (!upcomingClubNights.some(n => n.id === selectedNightId)) {
+            setSelectedNightId(upcomingClubNights[0].id);
+          }
+        } else if (activeTab === 'admin' && !showArchivedNights && upcomingClubNights.length > 0) {
+          if (!upcomingClubNights.some(n => n.id === selectedNightId)) {
+            setSelectedNightId(upcomingClubNights[0].id);
+          }
+        }
+      }, [activeTab, showArchivedNights, upcomingClubNights, selectedNightId]);
+
+      const selectedNight = useMemo(() => {
+        if (activeTab === 'admin' && showArchivedNights) {
+          return activeClubNights.find(n => n.id === selectedNightId) || activeClubNights[0] || null;
+        }
+        return upcomingClubNights.find(n => n.id === selectedNightId) || upcomingClubNights[0] || null;
+      }, [activeTab, showArchivedNights, activeClubNights, upcomingClubNights, selectedNightId]);
+
       const isAdmin = currentUser?.role === 'committee_admin' || currentUser?.role === 'super_admin';
+
+      // Auto-expire LFG posts whose available_night_ids are all past or cancelled
+      const upcomingNightIdSet = useMemo(() => new Set(upcomingClubNights.map(n => n.id)), [upcomingClubNights]);
+      const activeLfgPosts = useMemo(
+        () => lfgPosts.filter(post => (post.available_night_ids || []).some(nId => upcomingNightIdSet.has(nId))),
+        [lfgPosts, upcomingNightIdSet]
+      );
 
       const getUser = (id) => users.find(u => u.id === id) || { display_name: 'Former Member', discord_handle: null, attendance: 0 };
       const getSystemChannel = (sysName) => {
@@ -243,6 +360,21 @@
         return null;
       };
 
+      const fetchNightBookingsLive = async (nightId) => {
+        const { data } = await supabase
+          .from('table_bookings')
+          .select('id, table_number, status, players:booking_players(player_id, is_guest)')
+          .eq('club_night_id', nightId)
+          .neq('status', 'cancelled');
+        return data || [];
+      };
+
+      // Duplicate Booking Guard Helper: returns existing booking if user is already seated on that date
+      const findExistingBookingForUserOnNight = async (userId, nightId) => {
+        const nightBookings = await fetchNightBookingsLive(nightId);
+        return nightBookings.find(b => b.players?.some(p => p.player_id === userId && !p.is_guest)) || null;
+      };
+
       // Incoming Challenges
       const myIncomingChallenges = useMemo(() => {
         if (!currentUser) return [];
@@ -256,13 +388,37 @@
       const handleCreateTableBooking = async (formData) => {
         if (!currentUser) {
           openAuthModal('login');
-          return;
+          return { ok: false };
         }
 
-        const nextTableNum = getNextAvailableTableNumber(formData.nightId);
+        // Duplicate Booking Guard for regular members (admins can bypass)
+        const liveNightBookings = await fetchNightBookingsLive(formData.nightId);
+        if (!isAdmin) {
+          const existing = liveNightBookings.find(b =>
+            b.players?.some(p => p.player_id === currentUser.id && !p.is_guest)
+          );
+          if (existing) {
+            const msg = `You are already booked onto Table #${existing.table_number} for this club night. Please leave your current table first.`;
+            showStatusNotice(msg, 'error');
+            return { ok: false, error: msg };
+          }
+        }
+
+        const usedNumbers = liveNightBookings.map(b => b.table_number);
+        const nightObj = clubNights.find(n => n.id === formData.nightId);
+        const maxTables = nightObj ? nightObj.total_tables : 12;
+        let nextTableNum = null;
+        for (let i = 1; i <= maxTables; i++) {
+          if (!usedNumbers.includes(i)) {
+            nextTableNum = i;
+            break;
+          }
+        }
+
         if (!nextTableNum) {
-          alert('All tables for this night are currently claimed!');
-          return;
+          const msg = 'All tables for this night are currently claimed!';
+          showStatusNotice(msg, 'error');
+          return { ok: false, error: msg };
         }
 
         let tableStatus = 'open';
@@ -311,8 +467,9 @@
           .single();
 
         if (bookingErr) {
-          alert('Error booking table: ' + bookingErr.message);
-          return;
+          const msg = 'Error booking table: ' + bookingErr.message;
+          showStatusNotice(msg, 'error');
+          return { ok: false, error: msg };
         }
 
         const rowsWithId = playersToInsert.map(p => ({ ...p, booking_id: bookingData.id }));
@@ -330,6 +487,7 @@
         } else {
           pushNotification('quiet', 'Silent DB Save', `Table #${nextTableNum} pre-arranged. No Discord spam sent.`);
         }
+        return { ok: true };
       };
 
       const handleUpdateTableBooking = async (bookingId, updatedFields) => {
@@ -353,6 +511,23 @@
         }
 
         const isGuestPass = Boolean(guestNameInput);
+
+        // Duplicate Booking Guard when a regular member joins an open seat
+        if (!isGuestPass && !isAdmin) {
+          const targetBooking = bookings.find(b => b.id === bookingId);
+          const targetNightId = targetBooking?.club_night_id || selectedNightId;
+          if (targetNightId) {
+            const existing = await findExistingBookingForUserOnNight(currentUser.id, targetNightId);
+            if (existing) {
+              showStatusNotice(
+                `You are already booked onto Table #${existing.table_number} for this club night. Please leave your current table first.`,
+                'error'
+              );
+              return;
+            }
+          }
+        }
+
         const nameToUse = isGuestPass
           ? `${guestNameInput} (Guest of ${currentUser.display_name.split(' ')[0]})`
           : currentUser.display_name;
@@ -403,6 +578,48 @@
         fetchBookings();
       };
 
+      // --- ADMIN MODERATION: FORCE-DELETE TABLE & KICK INDIVIDUAL PLAYER/GUEST ---
+      const handleAdminForceDeleteTable = (booking) => {
+        if (!isAdmin) return;
+        setConfirmDialog({
+          title: `Delete Table #${booking.table_number}?`,
+          message: `This will permanently delete Table #${booking.table_number} (${booking.game_system?.name || 'Game'}) and remove all ${booking.players?.length || 0} seated player(s) and guest pass(es).`,
+          confirmLabel: 'Delete Table',
+          tone: 'danger',
+          onConfirm: async () => {
+            await supabase.from('booking_players').delete().eq('booking_id', booking.id);
+            const { error } = await supabase.from('table_bookings').delete().eq('id', booking.id);
+            setConfirmDialog(null);
+            if (error) {
+              showStatusNotice(`Could not delete table: ${error.message}`, 'error');
+              return;
+            }
+            fetchBookings();
+            showStatusNotice(`Table #${booking.table_number} deleted by Committee Admin.`);
+          }
+        });
+      };
+
+      const handleAdminKickPlayer = (booking, playerRow) => {
+        if (!isAdmin) return;
+        setConfirmDialog({
+          title: `Remove ${playerRow.guest_name}?`,
+          message: `Remove ${playerRow.guest_name}${playerRow.is_guest ? ' (Guest Pass)' : ''} from Table #${booking.table_number}? The table booking itself will remain open.`,
+          confirmLabel: 'Remove from Table',
+          tone: 'danger',
+          onConfirm: async () => {
+            const { error } = await supabase.from('booking_players').delete().eq('id', playerRow.id);
+            setConfirmDialog(null);
+            if (error) {
+              showStatusNotice(`Could not remove player: ${error.message}`, 'error');
+              return;
+            }
+            fetchBookings();
+            showStatusNotice(`Removed ${playerRow.guest_name} from Table #${booking.table_number}.`);
+          }
+        });
+      };
+
       // --- ACTIONS: NOTICE BOARD (LFG) ---
       const handleIssueChallenge = async ({ post, nightId, systemId, systemName, notes }) => {
         if (!currentUser) {
@@ -410,9 +627,35 @@
           return;
         }
 
-        const nextTableNum = getNextAvailableTableNumber(nightId);
+        // Duplicate Booking Guard for regular members
+        const liveNightBookings = await fetchNightBookingsLive(nightId);
+        if (!isAdmin) {
+          const existing = liveNightBookings.find(b =>
+            b.players?.some(p => p.player_id === currentUser.id && !p.is_guest)
+          );
+          if (existing) {
+            showStatusNotice(
+              `You are already booked onto Table #${existing.table_number} for this club night. Please leave your current table first.`,
+              'error'
+            );
+            setChallengeTargetPost(null);
+            return;
+          }
+        }
+
+        const usedNumbers = liveNightBookings.map(b => b.table_number);
+        const nightObj = clubNights.find(n => n.id === nightId);
+        const maxTables = nightObj ? nightObj.total_tables : 12;
+        let nextTableNum = null;
+        for (let i = 1; i <= maxTables; i++) {
+          if (!usedNumbers.includes(i)) {
+            nextTableNum = i;
+            break;
+          }
+        }
+
         if (!nextTableNum) {
-          alert('No tables left on that date!');
+          showStatusNotice('No tables left on that date!', 'error');
           return;
         }
 
@@ -433,7 +676,7 @@
           .single();
 
         if (bErr) {
-          alert('Error sending challenge: ' + bErr.message);
+          showStatusNotice('Error sending challenge: ' + bErr.message, 'error');
           return;
         }
 
@@ -508,6 +751,7 @@
       const handleAdminMoveDate = async (nightId, newLabel, newNotes) => {
         await supabase.from('club_nights').update({ label: newLabel, notes: newNotes }).eq('id', nightId);
         fetchInitialData();
+        showStatusNotice(`Updated club night to "${newLabel}".`);
         pushNotification('discord', '#club-announcements', `📢 DATE MOVE: Club night updated to ${newLabel}. Bookings transferred!`);
       };
 
@@ -515,14 +759,72 @@
         await supabase.from('club_nights').update({ status: 'cancelled' }).eq('id', nightId);
         await supabase.from('table_bookings').delete().eq('club_night_id', nightId);
         fetchInitialData();
+        showStatusNotice('Club night cancelled and associated bookings cleared.');
+      };
+
+      const handleUpdateUserRole = async (member, nextRole) => {
+        if (!isAdmin) return;
+        const committeeAdminCount = users.filter(
+          u => u.role === 'committee_admin' || u.role === 'super_admin'
+        ).length;
+
+        if (member.id === currentUser?.id && nextRole === 'member' && committeeAdminCount <= 1) {
+          showStatusNotice('Cannot demote yourself — you are the only remaining Committee Admin.', 'error');
+          return;
+        }
+
+        const { error } = await supabase
+          .from('profiles')
+          .update({ role: nextRole })
+          .eq('id', member.id);
+
+        if (error) {
+          showStatusNotice(`Could not update role: ${error.message}`, 'error');
+          return;
+        }
+
+        setUsers(prev => prev.map(u => (u.id === member.id ? { ...u, role: nextRole } : u)));
+        if (currentUser?.id === member.id) {
+          setCurrentUser(prev => ({ ...prev, role: nextRole }));
+          if (nextRole === 'member') setActiveTab('tables');
+        }
+        showStatusNotice(
+          nextRole === 'committee_admin'
+            ? `${member.display_name} promoted to Committee Admin.`
+            : `${member.display_name} demoted to Member.`
+        );
+      };
+
+      const handleGenerateFortnightlyThursdays = async () => {
+        if (!isAdmin) return;
+        const newNights = getNextFourFortnightlyThursdays(clubNights);
+        const { error } = await supabase.from('club_nights').insert(newNights);
+        if (error) {
+          showStatusNotice(`Could not generate club nights: ${error.message}`, 'error');
+          return;
+        }
+        await fetchInitialData();
+        showStatusNotice(
+          `Generated 4 fortnightly Thursdays: ${newNights[0].label} through ${newNights[newNights.length - 1].label}.`
+        );
       };
 
       const handleDeleteProfile = async (userId) => {
-        await supabase.from('profiles').delete().eq('id', userId);
+        // GDPR cleanup: remove LFG posts, table seats (including guests they brought), then profile row
+        await supabase.from('lfg_posts').delete().eq('user_id', userId);
+        await supabase.from('booking_players').delete().or(`player_id.eq.${userId},brought_by.eq.${userId}`);
+        const { error } = await supabase.from('profiles').delete().eq('id', userId);
+        if (error) {
+          showStatusNotice(`Could not delete account: ${error.message}`, 'error');
+          return;
+        }
         if (currentUser?.id === userId) {
           await supabase.auth.signOut();
+        } else {
+          showStatusNotice('Member profile and associated club data permanently deleted.');
         }
         fetchInitialData();
+        fetchBookings();
       };
 
       if (loading) {
@@ -597,7 +899,7 @@
                 >
                   <span>⚔️ Find a Buddy (LFG)</span>
                   <span className={`text-xs px-1.5 py-0.5 rounded-full ${activeTab === 'lfg' ? 'bg-slate-950/20 text-slate-950 font-bold' : 'bg-slate-800 text-slate-400'}`}>
-                    {lfgPosts.length}
+                    {activeLfgPosts.length}
                   </span>
                 </button>
 
@@ -657,19 +959,27 @@
             </div>
           </header>
 
-          {/* CONFIRMATION NOTICE BANNER */}
+          {/* CONFIRMATION / ALERT NOTICE BANNER */}
           {statusNotice && (
-            <div className="bg-emerald-950/80 border-b border-emerald-500/40 px-4 py-3">
+            <div className={`border-b px-4 py-3 ${
+              statusNotice.type === 'error'
+                ? 'bg-rose-950/85 border-rose-500/40'
+                : 'bg-emerald-950/80 border-emerald-500/40'
+            }`}>
               <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
-                <div className="text-xs sm:text-sm font-semibold text-emerald-200 flex items-center gap-2">
-                  <span>✓</span>
-                  <span>{statusNotice}</span>
+                <div className={`text-xs sm:text-sm font-semibold flex items-center gap-2 ${
+                  statusNotice.type === 'error' ? 'text-rose-200' : 'text-emerald-200'
+                }`}>
+                  <span>{statusNotice.type === 'error' ? '⚠️' : '✓'}</span>
+                  <span>{statusNotice.message}</span>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setStatusNotice('')}
+                  onClick={() => setStatusNotice(null)}
                   aria-label="Dismiss notice"
-                  className="text-xs text-emerald-300 hover:text-white font-bold px-2 py-0.5 rounded"
+                  className={`text-xs font-bold px-2 py-0.5 rounded hover:text-white ${
+                    statusNotice.type === 'error' ? 'text-rose-300' : 'text-emerald-300'
+                  }`}
                 >
                   ✕
                 </button>
@@ -722,9 +1032,17 @@
           {/* MAIN APP WORKSPACE */}
           <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-6">
             {/* TAB 1: TABLE BOOKING LOBBY */}
+            {activeTab === 'tables' && !selectedNight && (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-2">
+                <h2 className="text-lg font-bold text-white">No Upcoming Club Nights Scheduled</h2>
+                <p className="text-xs text-slate-400">
+                  All past club nights have been automatically archived. Check back soon or generate new Thursdays in the Committee Admin portal.
+                </p>
+              </div>
+            )}
             {activeTab === 'tables' && selectedNight && (
               <div className="space-y-6">
-                {/* Date Ribbon */}
+                {/* Date Ribbon (Upcoming / Today Only) */}
                 <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
                     <h2 className="text-sm font-bold uppercase tracking-wider text-slate-400">
@@ -735,7 +1053,7 @@
                     </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    {activeClubNights.map(night => {
+                    {upcomingClubNights.map(night => {
                       const isSelected = night.id === selectedNight.id;
                       const freeTables = Math.max(0, night.total_tables - getBookingsForNight(night.id).length);
                       return (
@@ -752,15 +1070,21 @@
                             <span className={`font-bold text-sm ${isSelected ? 'text-amber-400' : 'text-white'}`}>
                               {night.label}
                             </span>
-                            <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
-                              freeTables > 4
-                                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                                : freeTables > 0
-                                ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                                : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                            }`}>
-                              {freeTables} / {night.total_tables} free
-                            </span>
+                            {isSelected ? (
+                              <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                                freeTables > 4
+                                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                  : freeTables > 0
+                                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                  : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                              }`}>
+                                {freeTables} / {night.total_tables} free
+                              </span>
+                            ) : (
+                              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-800/80 text-slate-300 border border-slate-700">
+                                {night.total_tables} tables
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-slate-400 line-clamp-1">{night.notes}</p>
                         </button>
@@ -864,13 +1188,26 @@
                             </div>
                             <div className="space-y-1.5">
                               {booking.players?.map(p => (
-                                <div key={p.id} className="flex items-center justify-between bg-slate-950/80 px-3 py-1.5 rounded-lg border border-slate-800 text-xs">
-                                  <div className="flex items-center gap-2">
-                                    <span className="font-semibold text-slate-100">{p.guest_name}</span>
-                                    {p.is_guest && <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-semibold">Guest Pass</span>}
-                                    {p.player_id === booking.host_id && <span className="text-[10px] px-1.5 py-0.2 bg-amber-500/20 text-amber-300 rounded font-semibold">Host</span>}
+                                <div key={p.id} className="flex items-center justify-between gap-2 bg-slate-950/80 px-3 py-1.5 rounded-lg border border-slate-800 text-xs">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="font-semibold text-slate-100 truncate">{p.guest_name}</span>
+                                    {p.is_guest && <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-semibold shrink-0">Guest Pass</span>}
+                                    {p.player_id === booking.host_id && <span className="text-[10px] px-1.5 py-0.2 bg-amber-500/20 text-amber-300 rounded font-semibold shrink-0">Host</span>}
                                   </div>
-                                  <span className="text-[10px] text-emerald-400 font-bold">{p.invite_status}</span>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className="text-[10px] text-emerald-400 font-bold">{p.invite_status}</span>
+                                    {isAdmin && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAdminKickPlayer(booking, p)}
+                                        title={`Remove ${p.guest_name} from Table #${booking.table_number}`}
+                                        aria-label={`Remove ${p.guest_name}`}
+                                        className="w-5 h-5 rounded bg-rose-950/70 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-800/70 flex items-center justify-center text-[10px] font-bold transition"
+                                      >
+                                        ✕
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
                               ))}
                               {Array.from({ length: seatsLeft }).map((_, idx) => (
@@ -916,6 +1253,16 @@
                             <span className="text-xs text-slate-500 w-full text-center py-1">
                               {isPending ? 'Awaiting Challenge Response' : 'Table Full'}
                             </span>
+                          )}
+
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => handleAdminForceDeleteTable(booking)}
+                              className="w-full py-1.5 px-3 rounded-xl bg-rose-950/80 hover:bg-rose-700 text-rose-200 hover:text-white border border-rose-700/70 font-bold text-xs transition"
+                            >
+                              🗑️ Admin Delete Table
+                            </button>
                           )}
                         </div>
                       </div>
@@ -979,7 +1326,7 @@
                       className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white"
                     >
                       <option value="ALL">All Upcoming Thursdays</option>
-                      {activeClubNights.map(n => (
+                      {upcomingClubNights.map(n => (
                         <option key={n.id} value={n.id}>{n.label}</option>
                       ))}
                     </select>
@@ -1000,117 +1347,152 @@
                   </div>
                 </div>
 
-                {/* LFG Cards Grid */}
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                  {lfgPosts
+                {/* LFG Cards Grid (Auto-Expired Posts Filtered Out) */}
+                {(() => {
+                  const visibleLfgPosts = activeLfgPosts
                     .filter(post => lfgFilterNight === 'ALL' || (post.available_night_ids || []).includes(lfgFilterNight))
-                    .filter(post => lfgFilterSystem === 'ALL' || (post.games || []).some(g => g.systemName === lfgFilterSystem))
-                    .map(post => {
-                      const author = getUser(post.user_id);
-                      const isMe = currentUser && post.user_id === currentUser.id;
+                    .filter(post => lfgFilterSystem === 'ALL' || (post.games || []).some(g => g.systemName === lfgFilterSystem));
 
-                      return (
-                        <div key={post.id} className="bg-slate-900 border border-slate-800 hover:border-slate-700 rounded-2xl p-5 flex flex-col justify-between space-y-4">
-                          <div className="space-y-4">
-                            <div className="flex items-start justify-between gap-2">
+                  if (visibleLfgPosts.length === 0) {
+                    return (
+                      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-400">
+                        No active availability posts match your filters. Post your upcoming Thursdays to find an opponent!
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                      {visibleLfgPosts.map(post => {
+                        const author = getUser(post.user_id);
+                        const isMe = currentUser && post.user_id === currentUser.id;
+
+                        return (
+                          <div key={post.id} className="bg-slate-900 border border-slate-800 hover:border-slate-700 rounded-2xl p-5 flex flex-col justify-between space-y-4">
+                            <div className="space-y-4">
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                                    <span>{author.display_name}</span>
+                                    {isMe && <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">You</span>}
+                                  </h3>
+                                  <div className="text-xs text-indigo-400 font-medium">
+                                    {author.discord_handle ? `Discord: ${author.discord_handle}` : '📧 Email Member'}
+                                  </div>
+                                </div>
+                                <span className="text-[11px] font-bold px-2.5 py-1 rounded-full border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
+                                  {post.vibe}
+                                </span>
+                              </div>
+
+                              {/* Dates */}
                               <div>
-                                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                                  <span>{author.display_name}</span>
-                                  {isMe && <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">You</span>}
-                                </h3>
-                                <div className="text-xs text-indigo-400 font-medium">
-                                  {author.discord_handle ? `Discord: ${author.discord_handle}` : '📧 Email Member'}
+                                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                                  📅 Available Dates:
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {(post.available_night_ids || []).map(nId => {
+                                    const nObj = upcomingClubNights.find(n => n.id === nId);
+                                    if (!nObj) return null;
+                                    return (
+                                      <span key={nId} className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs font-bold">
+                                        {nObj.label}
+                                      </span>
+                                    );
+                                  })}
                                 </div>
                               </div>
-                              <span className="text-[11px] font-bold px-2.5 py-1 rounded-full border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
-                                {post.vibe}
-                              </span>
-                            </div>
 
-                            {/* Dates */}
-                            <div>
-                              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                                📅 Available Dates:
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                {(post.available_night_ids || []).map(nId => {
-                                  const nObj = activeClubNights.find(n => n.id === nId);
-                                  if (!nObj) return null;
-                                  return (
-                                    <span key={nId} className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs font-bold">
-                                      {nObj.label}
-                                    </span>
-                                  );
-                                })}
-                              </div>
-                            </div>
-
-                            {/* Games & Factions */}
-                            <div>
-                              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                                🎲 Systems & Factions:
-                              </div>
-                              <div className="space-y-1.5">
-                                {(post.games || []).map((g, i) => (
-                                  <div key={i} className="bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-2 text-xs">
-                                    <div className="flex items-center justify-between">
-                                      <span className="font-bold text-white">{g.systemName}</span>
-                                      <span className="text-[10px] font-mono text-indigo-400">{getSystemChannel(g.systemName)}</span>
+                              {/* Games & Factions */}
+                              <div>
+                                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                                  🎲 Systems & Factions:
+                                </div>
+                                <div className="space-y-1.5">
+                                  {(post.games || []).map((g, i) => (
+                                    <div key={i} className="bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-2 text-xs">
+                                      <div className="flex items-center justify-between">
+                                        <span className="font-bold text-white">{g.systemName}</span>
+                                        <span className="text-[10px] font-mono text-indigo-400">{getSystemChannel(g.systemName)}</span>
+                                      </div>
+                                      <div className="text-slate-400">Factions: {g.factions}</div>
                                     </div>
-                                    <div className="text-slate-400">Factions: {g.factions}</div>
-                                  </div>
-                                ))}
+                                  ))}
+                                </div>
                               </div>
+
+                              {post.notes && (
+                                <p className="text-xs text-slate-300 italic bg-slate-950/50 p-2.5 rounded-lg border border-slate-800/60">
+                                  "{post.notes}"
+                                </p>
+                              )}
                             </div>
 
-                            {post.notes && (
-                              <p className="text-xs text-slate-300 italic bg-slate-950/50 p-2.5 rounded-lg border border-slate-800/60">
-                                "{post.notes}"
-                              </p>
-                            )}
+                            <div className="pt-3 border-t border-slate-800">
+                              {isMe ? (
+                                <button
+                                  onClick={() => handleDeleteLfgPost(post.id)}
+                                  className="w-full py-2 rounded-xl bg-slate-800 hover:bg-rose-950 hover:text-rose-300 text-slate-300 text-xs font-semibold transition"
+                                >
+                                  🗑️ Remove My Post
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => {
+                                    if (!currentUser) openAuthModal('login');
+                                    else setChallengeTargetPost(post);
+                                  }}
+                                  className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-bold text-xs shadow transition flex items-center justify-center gap-2"
+                                >
+                                  <span>⚔️ Challenge {author.display_name.split(' ')[0]} & Book Table</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
-
-                          <div className="pt-3 border-t border-slate-800">
-                            {isMe ? (
-                              <button
-                                onClick={() => handleDeleteLfgPost(post.id)}
-                                className="w-full py-2 rounded-xl bg-slate-800 hover:bg-rose-950 hover:text-rose-300 text-slate-300 text-xs font-semibold transition"
-                              >
-                                🗑️ Remove My Post
-                              </button>
-                            ) : (
-                              <button
-                                onClick={() => {
-                                  if (!currentUser) openAuthModal('login');
-                                  else setChallengeTargetPost(post);
-                                }}
-                                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-bold text-xs shadow transition flex items-center justify-center gap-2"
-                              >
-                                <span>⚔️ Challenge {author.display_name.split(' ')[0]} & Book Table</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
             {/* TAB 3: COMMITTEE ADMIN PORTAL */}
             {activeTab === 'admin' && isAdmin && (
               <AdminPortal
-                clubNights={activeClubNights}
+                allClubNights={clubNights}
+                visibleClubNights={adminVisibleNights}
+                archivedCount={archivedClubNights.length}
+                showArchivedNights={showArchivedNights}
+                setShowArchivedNights={setShowArchivedNights}
+                todayIso={todayIso}
                 selectedNight={selectedNight}
                 setSelectedNightId={setSelectedNightId}
                 currentNightBookings={currentNightBookings}
                 users={users}
+                currentUser={currentUser}
                 getUser={getUser}
                 systems={systems}
                 onToggleAttendance={handleToggleAttendance}
                 onMoveDate={handleAdminMoveDate}
                 onCancelDate={handleAdminCancelDate}
-                onDeleteUser={handleDeleteProfile}
+                onForceDeleteTable={handleAdminForceDeleteTable}
+                onKickPlayer={handleAdminKickPlayer}
+                onUpdateUserRole={handleUpdateUserRole}
+                onGenerateFortnightly={handleGenerateFortnightlyThursdays}
+                onDeleteUser={(u) => {
+                  setConfirmDialog({
+                    title: `Delete Account for ${u.display_name}?`,
+                    message: `This permanently erases ${u.display_name}'s club profile, LFG posts, and active table seats under UK GDPR. This cannot be undone.`,
+                    confirmLabel: 'Delete Account',
+                    tone: 'danger',
+                    onConfirm: async () => {
+                      setConfirmDialog(null);
+                      await handleDeleteProfile(u.id);
+                    }
+                  });
+                }}
+                onNotify={showStatusNotice}
                 onRefresh={fetchInitialData}
               />
             )}
@@ -1121,9 +1503,9 @@
           {/* ========================================================================= */}
 
           {/* 1. BOOK A TABLE MODAL */}
-          {isBookModalOpen && (
+          {isBookModalOpen && selectedNight && (
             <BookTableModal
-              clubNights={activeClubNights}
+              clubNights={upcomingClubNights}
               defaultNightId={selectedNight.id}
               systems={systems}
               users={users}
@@ -1148,7 +1530,7 @@
             <ChallengePlayerModal
               post={challengeTargetPost}
               challengee={getUser(challengeTargetPost.user_id)}
-              clubNights={activeClubNights}
+              clubNights={upcomingClubNights}
               systems={systems}
               getBookingsForNight={getBookingsForNight}
               getSystemChannel={getSystemChannel}
@@ -1160,7 +1542,7 @@
           {/* 4. POST LFG MODAL */}
           {isLfgModalOpen && (
             <CreateLfgPostModal
-              clubNights={activeClubNights}
+              clubNights={upcomingClubNights}
               systems={systems}
               onClose={() => setIsLfgModalOpen(false)}
               onSubmit={handleCreateLfgPost}
@@ -1267,6 +1649,38 @@
           {termsPreviewOpen && (
             <TermsAndConditionsModal onClose={() => setTermsPreviewOpen(false)} />
           )}
+
+          {/* 9. CONFIRM ACTION MODAL (ADMIN DELETE / KICK / GDPR DELETE) */}
+          {confirmDialog && (
+            <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+                <div className="border-b border-slate-800 pb-3">
+                  <h3 className="text-lg font-bold text-white">{confirmDialog.title}</h3>
+                </div>
+                <p className="text-xs text-slate-300 leading-relaxed">{confirmDialog.message}</p>
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDialog(null)}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={confirmDialog.onConfirm}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold shadow transition ${
+                      confirmDialog.tone === 'danger'
+                        ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                        : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                    }`}
+                  >
+                    {confirmDialog.confirmLabel || 'Confirm'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       );
     }
@@ -1280,6 +1694,8 @@
       const [opponentId, setOpponentId] = useState('');
       const [guestName, setGuestName] = useState('');
       const [notes, setNotes] = useState('');
+      const [formError, setFormError] = useState('');
+      const [submitting, setSubmitting] = useState(false);
 
       const selectedSys = systems.find(s => s.id === systemId);
 
@@ -1289,6 +1705,16 @@
         if (found) setMaxPlayers(found.default_players || 2);
       };
 
+      const handleConfirmBooking = async () => {
+        setFormError('');
+        setSubmitting(true);
+        const res = await onSubmit({ nightId, systemId, systemName: selectedSys?.name, maxPlayers, joinType, opponentId, guestName, notes });
+        setSubmitting(false);
+        if (res && res.error) {
+          setFormError(res.error);
+        }
+      };
+
       return (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
@@ -1296,6 +1722,12 @@
               <h3 className="text-lg font-bold text-white">📅 Book a Club Table</h3>
               <button onClick={onClose} className="text-slate-400 hover:text-white text-sm">✕</button>
             </div>
+
+            {formError && (
+              <div className="bg-rose-950/70 border border-rose-600/60 text-rose-200 rounded-xl px-3.5 py-2.5 text-xs font-medium">
+                ⚠️ {formError}
+              </div>
+            )}
 
             <div className="space-y-4">
               <div>
@@ -1362,10 +1794,11 @@
             <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
               <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold">Cancel</button>
               <button
-                onClick={() => onSubmit({ nightId, systemId, systemName: selectedSys?.name, maxPlayers, joinType, opponentId, guestName, notes })}
-                className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-lg"
+                onClick={handleConfirmBooking}
+                disabled={submitting}
+                className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg"
               >
-                Confirm & Book Table
+                {submitting ? 'Checking Availability...' : 'Confirm & Book Table'}
               </button>
             </div>
           </div>
@@ -2558,9 +2991,40 @@
     }
 
     // --- COMPONENT: COMMITTEE ADMIN PORTAL ---
-    function AdminPortal({ clubNights, selectedNight, setSelectedNightId, currentNightBookings, users, getUser, systems, onToggleAttendance, onMoveDate, onCancelDate, onDeleteUser, onRefresh }) {
+    function AdminPortal({
+      allClubNights,
+      visibleClubNights,
+      archivedCount,
+      showArchivedNights,
+      setShowArchivedNights,
+      todayIso,
+      selectedNight,
+      setSelectedNightId,
+      currentNightBookings,
+      users,
+      currentUser,
+      getUser,
+      systems,
+      onToggleAttendance,
+      onMoveDate,
+      onCancelDate,
+      onForceDeleteTable,
+      onKickPlayer,
+      onUpdateUserRole,
+      onGenerateFortnightly,
+      onDeleteUser,
+      onNotify,
+      onRefresh
+    }) {
+      const [adminSubTab, setAdminSubTab] = useState('venue'); // 'venue' | 'members' | 'systems'
+      const [memberSearch, setMemberSearch] = useState('');
+      const [contactEmailModal, setContactEmailModal] = useState(null); // { memberName, email }
+      const [loadingEmailId, setLoadingEmailId] = useState(null);
+      const [generatingThursdays, setGeneratingThursdays] = useState(false);
+
       const [newSysName, setNewSysName] = useState('');
       const [newSysChannel, setNewSysChannel] = useState('#arrange-a-game-');
+      const [newNightDate, setNewNightDate] = useState('');
       const [newNightLabel, setNewNightLabel] = useState('');
       const [newNightTables, setNewNightTables] = useState(12);
 
@@ -2580,192 +3044,586 @@
         return { tableNum, booking };
       });
 
+      const committeeAdminCount = useMemo(
+        () => users.filter(u => u.role === 'committee_admin' || u.role === 'super_admin').length,
+        [users]
+      );
+
+      const filteredUsers = useMemo(() => {
+        const q = memberSearch.trim().toLowerCase();
+        if (!q) return users;
+        return users.filter(u =>
+          (u.display_name || '').toLowerCase().includes(q) ||
+          (u.discord_handle || '').toLowerCase().includes(q)
+        );
+      }, [users, memberSearch]);
+
+      const nextFourPreview = useMemo(() => getNextFourFortnightlyThursdays(allClubNights), [allClubNights]);
+
+      const handleCopyText = async (text, label) => {
+        try {
+          await navigator.clipboard.writeText(text);
+          onNotify(`Copied ${label} (${text}) to clipboard!`);
+        } catch (_err) {
+          onNotify(`Could not copy automatically — value: ${text}`, 'info');
+        }
+      };
+
+      const handleEmailMember = async (member) => {
+        setLoadingEmailId(member.id);
+        const { data: email, error } = await supabase.rpc('get_member_email_for_admin', {
+          target_user_id: member.id
+        });
+        setLoadingEmailId(null);
+
+        if (error) {
+          onNotify(`Could not retrieve member email: ${error.message}`, 'error');
+          return;
+        }
+        if (!email) {
+          onNotify(`No email address is registered for ${member.display_name}.`, 'error');
+          return;
+        }
+
+        // Keep email strictly ephemeral in React state (never written to profiles or browser storage)
+        setContactEmailModal({ memberName: member.display_name, email: String(email) });
+      };
+
       const handleAddSystem = async (e) => {
         e.preventDefault();
         if (!newSysName.trim()) return;
-        await supabase.from('game_systems').insert([{
+        const { error } = await supabase.from('game_systems').insert([{
           club_id: CLUB_ID,
           name: newSysName.trim(),
           default_players: 2,
           discord_channel: newSysChannel.trim() || '#general-games'
         }]);
+        if (error) {
+          onNotify(`Could not add game system: ${error.message}`, 'error');
+          return;
+        }
         setNewSysName('');
+        setNewSysChannel('#arrange-a-game-');
+        onNotify(`Added game system "${newSysName.trim()}".`);
         onRefresh();
+      };
+
+      const handleDateInputChange = (isoDate) => {
+        setNewNightDate(isoDate);
+        const parsed = parseIsoDateUTC(isoDate);
+        if (parsed) {
+          setNewNightLabel(formatClubNightLabelUTC(parsed));
+        }
       };
 
       const handleAddNight = async (e) => {
         e.preventDefault();
         if (!newNightLabel.trim()) return;
-        await supabase.from('club_nights').insert([{
+        const eventDateToUse = newNightDate || getTodayIsoDate();
+        const { error } = await supabase.from('club_nights').insert([{
           club_id: CLUB_ID,
-          event_date: '2026-12-24',
+          event_date: eventDateToUse,
           label: newNightLabel.trim(),
           total_tables: Number(newNightTables) || 12,
           notes: 'Fortnightly Club Night (7:00 PM - 10:30 PM)',
           status: 'active'
         }]);
+        if (error) {
+          onNotify(`Could not add club night: ${error.message}`, 'error');
+          return;
+        }
+        setNewNightDate('');
         setNewNightLabel('');
+        onNotify(`Added club night "${newNightLabel.trim()}".`);
         onRefresh();
       };
 
+      const handleGenerateClick = async () => {
+        setGeneratingThursdays(true);
+        await onGenerateFortnightly();
+        setGeneratingThursdays(false);
+      };
+
       return (
-        <div className="space-y-8">
-          {/* Top Admin Header */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-bold">
-                  Committee Admin View
-                </span>
-                <h2 className="text-xl font-bold text-white">Operations & Member Directory</h2>
+        <div className="space-y-6">
+          {/* Top Admin Header & Sub-Tabs */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-bold">
+                    Committee Admin Portal
+                  </span>
+                  <h2 className="text-xl font-bold text-white">Club Operations &amp; Moderation</h2>
+                </div>
+                <p className="text-xs text-slate-400 mt-1">
+                  Manage tables, attendance records, member roles, GDPR-safe contacts, and fortnightly schedules.
+                </p>
               </div>
-              <p className="text-xs text-slate-400 mt-1">Manage the table matrix, venue date overrides, and registered members.</p>
+
+              {/* 3 Clean Admin Sub-Tabs */}
+              <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setAdminSubTab('venue')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-bold transition ${
+                    adminSubTab === 'venue' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  📅 Venue &amp; Tables
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminSubTab('members')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                    adminSubTab === 'members' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <span>👥 Members &amp; Roles</span>
+                  <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                    adminSubTab === 'members' ? 'bg-slate-950/20 text-slate-950' : 'bg-slate-800 text-slate-400'
+                  }`}>
+                    {users.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminSubTab('systems')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-bold transition ${
+                    adminSubTab === 'systems' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  ⚙️ Game Systems
+                </button>
+              </div>
             </div>
-            {selectedNight && (
-              <div className="flex items-center gap-2">
-                <label className="text-xs font-bold uppercase text-slate-400">Managing:</label>
-                <select value={selectedNight.id} onChange={(e) => setSelectedNightId(e.target.value)} className="bg-slate-950 border border-amber-500/50 rounded-xl px-3.5 py-2 text-sm text-white font-bold">
-                  {clubNights.map(n => <option key={n.id} value={n.id}>{n.label}</option>)}
-                </select>
-              </div>
-            )}
           </div>
 
-          {/* VENUE DATE CONTROLS */}
-          {selectedNight && (
-            <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-base font-bold text-amber-400">📅 Venue Date Controls for "{selectedNight.label}"</h3>
-                  <p className="text-xs text-slate-400">Moving a date transfers all bookings and alerts affected players.</p>
+          {/* =============================================================== */}
+          {/* SUB-TAB 1: VENUE & TABLES                                       */}
+          {/* =============================================================== */}
+          {adminSubTab === 'venue' && (
+            <div className="space-y-6">
+              {/* Club Night Selector + Archived Nights Toggle */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="text-xs font-bold uppercase text-slate-400">Managing Date:</label>
+                  {visibleClubNights.length > 0 ? (
+                    <select
+                      value={selectedNight?.id || ''}
+                      onChange={(e) => setSelectedNightId(e.target.value)}
+                      className="bg-slate-950 border border-amber-500/50 rounded-xl px-3.5 py-2 text-sm text-white font-bold"
+                    >
+                      {visibleClubNights.map(n => {
+                        const isPast = n.event_date && n.event_date < todayIso;
+                        return (
+                          <option key={n.id} value={n.id}>
+                            {n.label}{isPast ? ' (Archived)' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  ) : (
+                    <span className="text-xs text-slate-400 italic">No upcoming club nights — toggle archived nights or generate new Thursdays.</span>
+                  )}
                 </div>
-                <button onClick={() => { if (confirm(`CANCEL ${selectedNight.label}?`)) onCancelDate(selectedNight.id); }} className="px-4 py-2 rounded-xl bg-rose-950/70 text-rose-300 border border-rose-800 text-xs font-bold">
-                  🚨 Cancel Date
-                </button>
+
+                <label className="flex items-center gap-2.5 cursor-pointer bg-slate-950 border border-slate-800 hover:border-slate-700 px-3.5 py-2 rounded-xl text-xs text-slate-200 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={showArchivedNights}
+                    onChange={(e) => setShowArchivedNights(e.target.checked)}
+                    className="accent-amber-500"
+                  />
+                  <span>Show Archived / Past Nights</span>
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px] font-bold">
+                    {archivedCount}
+                  </span>
+                </label>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
-                <input type="text" value={editLabel} onChange={(e) => setEditLabel(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
-                <input type="text" value={editNotes} onChange={(e) => setEditNotes(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
-                <button onClick={() => onMoveDate(selectedNight.id, editLabel, editNotes)} className="py-2 px-4 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs">
-                  🔄 Save / Move Date
-                </button>
-              </div>
+
+              {/* VENUE DATE CONTROLS */}
+              {selectedNight && (
+                <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-base font-bold text-amber-400">📅 Venue Date Controls for &quot;{selectedNight.label}&quot;</h3>
+                        {selectedNight.event_date && selectedNight.event_date < todayIso && (
+                          <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[10px] font-bold uppercase">
+                            Archived
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-400">Moving a date transfers all bookings and alerts affected players.</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { if (confirm(`CANCEL ${selectedNight.label}?`)) onCancelDate(selectedNight.id); }}
+                      className="px-4 py-2 rounded-xl bg-rose-950/70 hover:bg-rose-800 text-rose-300 hover:text-white border border-rose-800 text-xs font-bold transition"
+                    >
+                      🚨 Cancel Date
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+                    <input type="text" value={editLabel} onChange={(e) => setEditLabel(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
+                    <input type="text" value={editNotes} onChange={(e) => setEditNotes(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
+                    <button type="button" onClick={() => onMoveDate(selectedNight.id, editLabel, editNotes)} className="py-2 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition">
+                      🔄 Save / Move Date
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* 12-TABLE ATTENDANCE & MODERATION MATRIX */}
+              {selectedNight && (
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                  <h3 className="text-base font-bold text-white">📋 Game Night Table &amp; Attendance Matrix</h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-slate-400 uppercase tracking-wider text-[11px]">
+                          <th className="py-3 px-3">Table #</th>
+                          <th className="py-3 px-3">Status</th>
+                          <th className="py-3 px-3">Game System</th>
+                          <th className="py-3 px-3">Players &amp; Attendance Check-In</th>
+                          <th className="py-3 px-3 text-right">Moderation</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {matrixRows.map(({ tableNum, booking }) => {
+                          if (!booking) {
+                            return (
+                              <tr key={tableNum} className="bg-slate-950/30 text-slate-500">
+                                <td className="py-3 px-3 font-mono font-bold">Table #{tableNum}</td>
+                                <td className="py-3 px-3"><span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">Unclaimed</span></td>
+                                <td className="py-3 px-3">—</td>
+                                <td className="py-3 px-3 italic">Available for booking</td>
+                                <td className="py-3 px-3 text-right">—</td>
+                              </tr>
+                            );
+                          }
+                          return (
+                            <tr key={tableNum} className="hover:bg-slate-950/40">
+                              <td className="py-3 px-3 font-mono font-bold text-amber-400 align-top">Table #{tableNum}</td>
+                              <td className="py-3 px-3 align-top">
+                                <span className="px-2 py-0.5 rounded font-bold bg-emerald-500/20 text-emerald-300">
+                                  {booking.players?.length || 0}/{booking.max_players} Seated
+                                </span>
+                              </td>
+                              <td className="py-3 px-3 font-bold text-white align-top">
+                                <div>{booking.game_system?.name}</div>
+                                {booking.game_notes && <div className="text-[11px] font-normal text-slate-400">{booking.game_notes}</div>}
+                              </td>
+                              <td className="py-3 px-3 align-top space-y-1.5">
+                                {booking.players && booking.players.length > 0 ? (
+                                  booking.players.map(p => (
+                                    <div key={p.id} className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-lg">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className="font-bold text-white truncate">{p.guest_name}</span>
+                                        {p.is_guest && (
+                                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-semibold shrink-0">
+                                            Guest Pass
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-2.5 shrink-0">
+                                        {!p.is_guest && (
+                                          <label className="flex items-center gap-1.5 cursor-pointer">
+                                            <input type="checkbox" checked={Boolean(p.attended)} onChange={() => onToggleAttendance(booking.id, p.player_id)} className="rounded accent-amber-500" />
+                                            <span className={p.attended ? 'text-amber-400 font-bold' : 'text-slate-400'}>Attended (+1)</span>
+                                          </label>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => onKickPlayer(booking, p)}
+                                          title={`Remove ${p.guest_name} from Table #${tableNum}`}
+                                          aria-label={`Remove ${p.guest_name}`}
+                                          className="w-5 h-5 rounded bg-rose-950/70 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-800/70 flex items-center justify-center text-[10px] font-bold transition"
+                                        >
+                                          ✕
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))
+                                ) : (
+                                  <span className="text-slate-500 italic">No players seated</span>
+                                )}
+                              </td>
+                              <td className="py-3 px-3 align-top text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => onForceDeleteTable(booking)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-rose-950/80 hover:bg-rose-700 text-rose-200 hover:text-white border border-rose-700/70 text-[11px] font-bold transition whitespace-nowrap"
+                                >
+                                  🗑️ Admin Delete Table
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
-          {/* 12-TABLE ATTENDANCE MATRIX */}
-          {selectedNight && (
+          {/* =============================================================== */}
+          {/* SUB-TAB 2: MEMBERS & ROLES                                      */}
+          {/* =============================================================== */}
+          {adminSubTab === 'members' && (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
-              <h3 className="text-base font-bold text-white">📋 Game Night Table & Attendance Matrix</h3>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-white">👥 Members &amp; Roles Directory ({filteredUsers.length} of {users.length})</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Promote committee admins, copy Discord tags, or look up member email on demand via GDPR-safe admin RPC.
+                  </p>
+                </div>
+                <div className="w-full sm:w-72">
+                  <input
+                    type="text"
+                    value={memberSearch}
+                    onChange={(e) => setMemberSearch(e.target.value)}
+                    placeholder="🔍 Search name or @discord..."
+                    className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2 text-xs text-white"
+                  />
+                </div>
+              </div>
+
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-slate-800 text-slate-400 uppercase tracking-wider text-[11px]">
-                      <th className="py-3 px-3">Table #</th>
-                      <th className="py-3 px-3">Status</th>
-                      <th className="py-3 px-3">Game System</th>
-                      <th className="py-3 px-3">Players & Attendance Check-In</th>
+                    <tr className="border-b border-slate-800 text-slate-400 uppercase text-[11px]">
+                      <th className="py-2.5 px-3">Member</th>
+                      <th className="py-2.5 px-3">Discord</th>
+                      <th className="py-2.5 px-3">Role</th>
+                      <th className="py-2.5 px-3">Attendance</th>
+                      <th className="py-2.5 px-3">T&amp;Cs Accepted</th>
+                      <th className="py-2.5 px-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
-                    {matrixRows.map(({ tableNum, booking }) => {
-                      if (!booking) {
-                        return (
-                          <tr key={tableNum} className="bg-slate-950/30 text-slate-500">
-                            <td className="py-3 px-3 font-mono font-bold">Table #{tableNum}</td>
-                            <td className="py-3 px-3"><span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">Unclaimed</span></td>
-                            <td className="py-3 px-3">—</td>
-                            <td className="py-3 px-3 italic">Available for booking</td>
-                          </tr>
-                        );
-                      }
+                    {filteredUsers.map(u => {
+                      const isSelf = currentUser?.id === u.id;
+                      const isMemberAdmin = u.role === 'committee_admin';
+                      const isSuperAdmin = u.role === 'super_admin';
+                      const isSoleAdminSelf = isSelf && isMemberAdmin && committeeAdminCount <= 1;
+
                       return (
-                        <tr key={tableNum} className="hover:bg-slate-950/40">
-                          <td className="py-3 px-3 font-mono font-bold text-amber-400 align-top">Table #{tableNum}</td>
-                          <td className="py-3 px-3 align-top">
-                            <span className="px-2 py-0.5 rounded font-bold bg-emerald-500/20 text-emerald-300">
-                              {booking.players?.length || 0}/{booking.max_players} Seated
+                        <tr key={u.id} className="hover:bg-slate-950/40">
+                          <td className="py-3 px-3 font-bold text-white">
+                            <div className="flex items-center gap-1.5">
+                              <span>{u.display_name}</span>
+                              {isSelf && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">
+                                  You
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-indigo-400 font-mono">
+                            {u.discord_handle || <span className="text-slate-600">—</span>}
+                          </td>
+                          <td className="py-3 px-3">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                              isSuperAdmin
+                                ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
+                                : isMemberAdmin
+                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                : 'bg-slate-800 text-slate-300 border-slate-700'
+                            }`}>
+                              {u.role || 'member'}
                             </span>
                           </td>
-                          <td className="py-3 px-3 font-bold text-white align-top">
-                            <div>{booking.game_system?.name}</div>
-                            {booking.game_notes && <div className="text-[11px] font-normal text-slate-400">{booking.game_notes}</div>}
-                          </td>
-                          <td className="py-3 px-3 align-top space-y-1.5">
-                            {booking.players?.map(p => (
-                              <div key={p.id} className="flex items-center justify-between bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-lg">
-                                <span className="font-bold text-white mr-2">{p.guest_name}</span>
-                                {!p.is_guest && (
-                                  <label className="flex items-center gap-1.5 cursor-pointer">
-                                    <input type="checkbox" checked={p.attended} onChange={() => onToggleAttendance(booking.id, p.player_id)} className="rounded accent-amber-500" />
-                                    <span className={p.attended ? 'text-amber-400 font-bold' : 'text-slate-400'}>Attended (+1)</span>
-                                  </label>
-                                )}
-                              </div>
-                            ))}
+                          <td className="py-3 px-3 font-bold text-amber-400">🏅 {u.attendance || 0}</td>
+                          <td className="py-3 px-3 text-slate-400">{formatShortDate(u.accepted_terms_at)}</td>
+                          <td className="py-3 px-3">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              {/* Promote / Demote Role */}
+                              {!isSuperAdmin && (
+                                isMemberAdmin ? (
+                                  <button
+                                    type="button"
+                                    disabled={isSoleAdminSelf}
+                                    title={isSoleAdminSelf ? 'Cannot demote yourself while you are the only remaining Committee Admin' : 'Demote to Member'}
+                                    onClick={() => onUpdateUserRole(u, 'member')}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-200 border border-slate-700 font-semibold transition"
+                                  >
+                                    Demote to Member
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => onUpdateUserRole(u, 'committee_admin')}
+                                    className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-500/40 font-semibold transition"
+                                  >
+                                    Promote to Admin
+                                  </button>
+                                )
+                              )}
+
+                              {/* Copy Discord */}
+                              {u.discord_handle && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyText(u.discord_handle, `${u.display_name}'s Discord`)}
+                                  className="px-2.5 py-1 rounded-lg bg-[#5865F2]/20 hover:bg-[#5865F2] text-indigo-300 hover:text-white border border-[#5865F2]/40 font-semibold transition"
+                                >
+                                  💬 Copy Discord
+                                </button>
+                              )}
+
+                              {/* Email Member (GDPR-Safe RPC) */}
+                              <button
+                                type="button"
+                                disabled={loadingEmailId === u.id}
+                                onClick={() => handleEmailMember(u)}
+                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white border border-slate-700 font-semibold transition disabled:opacity-50"
+                              >
+                                {loadingEmailId === u.id ? 'Loading...' : '✉️ Email Member'}
+                              </button>
+
+                              {/* GDPR Delete Account */}
+                              <button
+                                type="button"
+                                onClick={() => onDeleteUser(u)}
+                                className="px-2.5 py-1 rounded-lg bg-rose-950/70 hover:bg-rose-700 text-rose-300 hover:text-white border border-rose-800/70 font-semibold transition"
+                              >
+                                🗑️ Delete Account
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
                     })}
+                    {filteredUsers.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-8 text-center text-slate-500">
+                          No members match &quot;{memberSearch}&quot;.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
             </div>
           )}
 
-          {/* MASTER USER DIRECTORY */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
-            <h3 className="text-base font-bold text-white">👥 Master Member Directory ({users.length} Profiles)</h3>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-800 text-slate-400 uppercase text-[11px]">
-                    <th className="py-2.5 px-3">Member Name</th>
-                    <th className="py-2.5 px-3">Discord Handle</th>
-                    <th className="py-2.5 px-3">Role</th>
-                    <th className="py-2.5 px-3">Attendances</th>
-                    <th className="py-2.5 px-3 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {users.map(u => (
-                    <tr key={u.id}>
-                      <td className="py-2.5 px-3 font-bold text-white">{u.display_name}</td>
-                      <td className="py-2.5 px-3 text-indigo-400">{u.discord_handle || '—'}</td>
-                      <td className="py-2.5 px-3 uppercase text-[10px] font-bold text-amber-400">{u.role}</td>
-                      <td className="py-2.5 px-3 font-bold text-amber-400">🏅 {u.attendance || 0}</td>
-                      <td className="py-2.5 px-3 text-right">
-                        <button onClick={() => { if (confirm(`Delete profile for ${u.display_name}?`)) onDeleteUser(u.id); }} className="px-2.5 py-1 rounded bg-rose-950/60 text-rose-300">
-                          Delete
-                        </button>
-                      </td>
-                    </tr>
+          {/* =============================================================== */}
+          {/* SUB-TAB 3: GAME SYSTEMS & SCHEDULE AUTOMATION                   */}
+          {/* =============================================================== */}
+          {adminSubTab === 'systems' && (
+            <div className="space-y-6">
+              {/* Recurring Fortnightly Thursday Generator */}
+              <div className="bg-slate-900 border border-amber-500/35 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                  <div>
+                    <h3 className="text-base font-bold text-amber-400">📅 Recurring Fortnightly Thursday Generator</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Automatically schedules the next 4 fortnightly club nights (+14, +28, +42, +56 days after the latest scheduled date), with 12 tables each.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={generatingThursdays}
+                    onClick={handleGenerateClick}
+                    className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 transition shrink-0"
+                  >
+                    {generatingThursdays ? 'Generating...' : '➕ Generate Next 4 Fortnightly Thursdays'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+                  {nextFourPreview.map((n, idx) => (
+                    <div key={idx} className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 text-xs">
+                      <div className="font-bold text-white">{n.label}</div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 font-mono">{n.event_date} • 12 tables</div>
+                    </div>
                   ))}
-                </tbody>
-              </table>
+                </div>
+              </div>
+
+              {/* Manual Add System & Add Single Club Night Forms */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <form onSubmit={handleAddSystem} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+                  <h4 className="text-sm font-bold text-white">➕ Add Game System &amp; Discord Route</h4>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input type="text" required placeholder="System Name" value={newSysName} onChange={(e) => setNewSysName(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
+                    <input type="text" placeholder="#channel-name" value={newSysChannel} onChange={(e) => setNewSysChannel(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-indigo-300 font-mono" />
+                  </div>
+                  <button type="submit" className="w-full py-2 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold transition">Add System</button>
+                </form>
+
+                <form onSubmit={handleAddNight} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+                  <h4 className="text-sm font-bold text-white">📅 Unlock / Add Single Club Night Date</h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input type="date" value={newNightDate} onChange={(e) => handleDateInputChange(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
+                    <input type="text" required placeholder="e.g. Thu 7 Jan 2027" value={newNightLabel} onChange={(e) => setNewNightLabel(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
+                    <input type="number" min="1" max="50" value={newNightTables} onChange={(e) => setNewNightTables(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
+                  </div>
+                  <button type="submit" className="w-full py-2 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold transition">Add Date</button>
+                </form>
+              </div>
+
+              {/* Active Game Systems Reference List */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+                <h4 className="text-sm font-bold text-white">🎲 Configured Game Systems ({systems.length})</h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {systems.map(s => (
+                    <div key={s.id} className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs">
+                      <span className="font-bold text-white">{s.name}</span>
+                      <span className="font-mono text-[11px] text-indigo-400">{s.discord_channel || '#general-games'}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
-          </div>
+          )}
 
-          {/* SYSTEMS & FUTURE DATES FORMS */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <form onSubmit={handleAddSystem} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
-              <h4 className="text-sm font-bold text-white">➕ Add Game System & Discord Route</h4>
-              <div className="grid grid-cols-2 gap-2">
-                <input type="text" placeholder="System Name" value={newSysName} onChange={(e) => setNewSysName(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
-                <input type="text" placeholder="#channel-name" value={newSysChannel} onChange={(e) => setNewSysChannel(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-indigo-300 font-mono" />
-              </div>
-              <button type="submit" className="w-full py-2 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold">Add System</button>
-            </form>
+          {/* EPHEMERAL GDPR-SAFE CONTACT MEMBER MODAL */}
+          {contactEmailModal && (
+            <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <h3 className="text-base font-bold text-white">✉️ Contact {contactEmailModal.memberName}</h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">Retrieved on-demand via admin RPC (never stored in public tables).</p>
+                  </div>
+                  <button type="button" onClick={() => setContactEmailModal(null)} className="text-slate-400 hover:text-white text-sm">✕</button>
+                </div>
 
-            <form onSubmit={handleAddNight} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
-              <h4 className="text-sm font-bold text-white">📅 Unlock / Add Club Night Date</h4>
-              <div className="grid grid-cols-3 gap-2">
-                <input type="text" placeholder="e.g. Thu 7 Jan 2027" value={newNightLabel} onChange={(e) => setNewNightLabel(e.target.value)} className="col-span-2 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
-                <input type="number" value={newNightTables} onChange={(e) => setNewNightTables(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
+                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 flex items-center justify-between gap-2">
+                  <span className="text-xs font-mono text-emerald-300 break-all">{contactEmailModal.email}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(contactEmailModal.email, `${contactEmailModal.memberName}'s email`)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold shrink-0 transition"
+                  >
+                    Copy
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setContactEmailModal(null)}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition"
+                  >
+                    Close
+                  </button>
+                  <a
+                    href={`mailto:${encodeURIComponent(contactEmailModal.email)}`}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow transition"
+                  >
+                    Open Email Client
+                  </a>
+                </div>
               </div>
-              <button type="submit" className="w-full py-2 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold">Add Date</button>
-            </form>
-          </div>
+            </div>
+          )}
         </div>
       );
     }
