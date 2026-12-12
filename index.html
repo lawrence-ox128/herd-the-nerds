@@ -155,6 +155,11 @@
       const [confirmDialog, setConfirmDialog] = useState(null); // { title, message, confirmLabel, tone, onConfirm }
       const [showArchivedNights, setShowArchivedNights] = useState(false);
       const [termsPreviewOpen, setTermsPreviewOpen] = useState(false);
+      const [isBugReportModalOpen, setIsBugReportModalOpen] = useState(false);
+      const [isMembersDirectoryOpen, setIsMembersDirectoryOpen] = useState(false);
+      const [viewingMemberProfile, setViewingMemberProfile] = useState(null);
+      const [bugReports, setBugReports] = useState([]);
+      const [bugReportsLoading, setBugReportsLoading] = useState(false);
       const isSigningUpRef = useRef(false);
       const isPasswordRecoveryRef = useRef(false);
 
@@ -452,6 +457,109 @@
       const getSystemChannel = (sysName) => {
         const found = systems.find(s => s.name === sysName);
         return found ? found.discord_channel : '#general-games';
+      };
+
+      // --- PUBLIC MEMBER PROFILE VIEWER (STRICT UK GDPR: NO EMAIL FETCHED OR SHOWN) ---
+      const openMemberProfile = (userIdOrObj) => {
+        if (!userIdOrObj) return;
+        const memberObj = typeof userIdOrObj === 'string'
+          ? users.find(u => u.id === userIdOrObj)
+          : (users.find(u => u.id === userIdOrObj.id) || userIdOrObj);
+        if (!memberObj || !memberObj.id) {
+          showStatusNotice('This member profile is no longer available.', 'info');
+          return;
+        }
+        setViewingMemberProfile(memberObj);
+      };
+
+      // --- BUG REPORTS (ADMIN FETCH & MODERATION + PUBLIC SUBMISSION) ---
+      const fetchBugReports = async () => {
+        if (!isAdmin) return;
+        setBugReportsLoading(true);
+        const { data, error } = await supabase
+          .from('bug_reports')
+          .select('*')
+          .order('created_at', { ascending: false });
+        setBugReportsLoading(false);
+        if (error) {
+          showStatusNotice(`Could not load bug reports: ${error.message}`, 'error');
+          return;
+        }
+        setBugReports(data || []);
+      };
+
+      useEffect(() => {
+        if (isAdmin) {
+          fetchBugReports();
+        } else {
+          setBugReports([]);
+        }
+      }, [isAdmin]);
+
+      const handleSubmitBugReport = async ({ category, description, reporterName }) => {
+        const cleanDescription = String(description || '').trim();
+        if (!cleanDescription) {
+          return { ok: false, error: 'Please describe the issue or feedback before submitting.' };
+        }
+        const { error } = await supabase.from('bug_reports').insert([{
+          club_id: currentUser?.club_id || CLUB_ID,
+          reporter_id: currentUser?.id || null,
+          reporter_name: String(reporterName || '').trim() || 'Anonymous Member',
+          category,
+          description: cleanDescription,
+          page_context: `Tab: ${activeTab} | Night: ${selectedNight?.label || 'None'}`,
+          device_info: navigator.userAgent,
+          status: 'open'
+        }]);
+
+        if (error) {
+          showStatusNotice(`Could not submit report: ${error.message}`, 'error');
+          return { ok: false, error: error.message };
+        }
+
+        if (isAdmin) {
+          fetchBugReports();
+        }
+        setIsBugReportModalOpen(false);
+        showStatusNotice('Thanks! Your report has been sent to the club committee.');
+        return { ok: true };
+      };
+
+      const handleUpdateBugReportStatus = async (report, nextStatus) => {
+        if (!isAdmin || !report?.id) return;
+        const { error } = await supabase
+          .from('bug_reports')
+          .update({ status: nextStatus })
+          .eq('id', report.id);
+        if (error) {
+          showStatusNotice(`Could not update bug report: ${error.message}`, 'error');
+          return;
+        }
+        setBugReports(prev => prev.map(r => (r.id === report.id ? { ...r, status: nextStatus } : r)));
+        showStatusNotice(nextStatus === 'resolved' ? 'Bug report marked as resolved.' : 'Bug report reopened.');
+      };
+
+      const handleDeleteBugReport = (report) => {
+        if (!isAdmin || !report?.id) return;
+        setConfirmDialog({
+          title: 'Delete Bug Report?',
+          message: `Permanently delete this "${report.category || 'Bug'}" report submitted by ${report.reporter_name || 'Anonymous Member'}?`,
+          confirmLabel: 'Delete Report',
+          tone: 'danger',
+          onConfirm: async () => {
+            setConfirmDialog(null);
+            const { error } = await supabase
+              .from('bug_reports')
+              .delete()
+              .eq('id', report.id);
+            if (error) {
+              showStatusNotice(`Could not delete bug report: ${error.message}`, 'error');
+              return;
+            }
+            setBugReports(prev => prev.filter(r => r.id !== report.id));
+            showStatusNotice('Bug report deleted.');
+          }
+        });
       };
 
       const getBookingsForNight = (nightId) => bookings.filter(b => b.club_night_id === nightId && b.status !== 'cancelled');
@@ -1539,7 +1647,18 @@
                               {booking.players?.map(p => (
                                 <div key={p.id} className="flex items-center justify-between gap-2 bg-slate-950/80 px-3 py-1.5 rounded-lg border border-slate-800 text-xs">
                                   <div className="flex items-center gap-2 min-w-0">
-                                    <span className="font-semibold text-slate-100 truncate">{p.guest_name}</span>
+                                    {!p.is_guest && p.player_id ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => openMemberProfile(p.player_id)}
+                                        title={`View ${p.guest_name}'s public club profile`}
+                                        className="font-semibold text-slate-100 hover:text-amber-300 hover:underline truncate text-left transition"
+                                      >
+                                        {p.guest_name}
+                                      </button>
+                                    ) : (
+                                      <span className="font-semibold text-slate-100 truncate">{p.guest_name}</span>
+                                    )}
                                     {p.is_guest && <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-semibold shrink-0">Guest Pass</span>}
                                     {p.player_id === booking.host_id && <span className="text-[10px] px-1.5 py-0.2 bg-amber-500/20 text-amber-300 rounded font-semibold shrink-0">Host</span>}
                                   </div>
@@ -1654,15 +1773,24 @@
                       Post your available Thursdays and game systems. Alerts only go out when someone clicks <strong>"Challenge"</strong> on your card (routing to that game system's Discord channel)!
                     </p>
                   </div>
-                  <button
-                    onClick={() => {
-                      if (!currentUser) openAuthModal('login');
-                      else setIsLfgModalOpen(true);
-                    }}
-                    className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 shrink-0 transition"
-                  >
-                    📌 Post My Availability
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setIsMembersDirectoryOpen(true)}
+                      className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-slate-500 text-slate-100 font-bold text-sm transition"
+                    >
+                      👥 Club Members
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (!currentUser) openAuthModal('login');
+                        else setIsLfgModalOpen(true);
+                      }}
+                      className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 shrink-0 transition"
+                    >
+                      📌 Post My Availability
+                    </button>
+                  </div>
                 </div>
 
                 {/* Filters & Active Notice Counter */}
@@ -1741,7 +1869,18 @@
                                   <div className="flex items-start justify-between gap-2">
                                     <div>
                                       <h3 className="text-base font-bold text-white flex items-center gap-2">
-                                        <span>{author.display_name}</span>
+                                        {author.id ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => openMemberProfile(post.user_id)}
+                                            title={`View ${author.display_name}'s public club profile`}
+                                            className="hover:text-amber-300 hover:underline text-left transition"
+                                          >
+                                            {author.display_name}
+                                          </button>
+                                        ) : (
+                                          <span>{author.display_name}</span>
+                                        )}
                                         {isMe && <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">You</span>}
                                       </h3>
                                       <div className="text-xs text-indigo-400 font-medium">
@@ -1908,11 +2047,51 @@
                     }
                   });
                 }}
+                bugReports={bugReports}
+                bugReportsLoading={bugReportsLoading}
+                onRefreshBugReports={fetchBugReports}
+                onUpdateBugReportStatus={handleUpdateBugReportStatus}
+                onDeleteBugReport={handleDeleteBugReport}
                 onNotify={showStatusNotice}
                 onRefresh={fetchInitialData}
               />
             )}
           </main>
+
+          {/* SLIM GLOBAL FOOTER BAR (VISIBLE ON ALL TABS & WHEN LOGGED OUT) */}
+          <footer className="border-t border-slate-800/90 bg-slate-950/90 mt-10">
+            <div className="max-w-7xl mx-auto px-4 py-3.5 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+                <span className="font-bold text-slate-300">🛡️ Herd the Nerds</span>
+                <span className="text-slate-600">•</span>
+                <span>Club Night Table Allocations &amp; Notice Board</span>
+                <span className="text-slate-600">•</span>
+                <button
+                  type="button"
+                  onClick={() => setTermsPreviewOpen(true)}
+                  className="hover:text-amber-300 underline decoration-slate-700 hover:decoration-amber-400 transition"
+                >
+                  UK GDPR &amp; Terms
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsMembersDirectoryOpen(true)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white font-semibold transition"
+                >
+                  👥 Club Members ({users.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsBugReportModalOpen(true)}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-amber-500/15 border border-slate-700 hover:border-amber-500/50 text-amber-300 font-bold transition"
+                >
+                  🐞 Report a Bug / Feedback
+                </button>
+              </div>
+            </div>
+          </footer>
 
           {/* ========================================================================= */}
           {/* ALL PRODUCTION MODALS (RESTORED EXACTLY AS IN PROTOTYPE)                  */}
@@ -2067,7 +2246,42 @@
             <TermsAndConditionsModal onClose={() => setTermsPreviewOpen(false)} />
           )}
 
-          {/* 9. CONFIRM ACTION MODAL (ADMIN DELETE / KICK / GDPR DELETE) */}
+          {/* 9. REPORT A BUG / FEEDBACK MODAL */}
+          {isBugReportModalOpen && (
+            <BugReportModal
+              currentUser={currentUser}
+              activeTab={activeTab}
+              selectedNightLabel={selectedNight?.label || 'None'}
+              onClose={() => setIsBugReportModalOpen(false)}
+              onSubmit={handleSubmitBugReport}
+            />
+          )}
+
+          {/* 10. CLUB MEMBERS DIRECTORY MODAL (GDPR-SAFE PUBLIC ROSTER) */}
+          {isMembersDirectoryOpen && (
+            <ClubMembersDirectoryModal
+              users={users}
+              currentUser={currentUser}
+              onSelectMember={(member) => {
+                setIsMembersDirectoryOpen(false);
+                openMemberProfile(member);
+              }}
+              onClose={() => setIsMembersDirectoryOpen(false)}
+            />
+          )}
+
+          {/* 11. PUBLIC MEMBER PROFILE VIEWER MODAL (STRICT UK GDPR) */}
+          {viewingMemberProfile && (
+            <PublicMemberProfileModal
+              member={users.find(u => u.id === viewingMemberProfile.id) || viewingMemberProfile}
+              isMe={Boolean(currentUser && viewingMemberProfile.id === currentUser.id)}
+              activeLfgCount={activeLfgPosts.filter(p => p.user_id === viewingMemberProfile.id).length}
+              onNotify={showStatusNotice}
+              onClose={() => setViewingMemberProfile(null)}
+            />
+          )}
+
+          {/* 12. CONFIRM ACTION MODAL (ADMIN DELETE / KICK / GDPR DELETE) */}
           {confirmDialog && (
             <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
               <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
@@ -4125,10 +4339,16 @@
       onRefreshSystems,
       onDeleteSystem,
       onDeleteUser,
+      bugReports,
+      bugReportsLoading,
+      onRefreshBugReports,
+      onUpdateBugReportStatus,
+      onDeleteBugReport,
       onNotify,
       onRefresh
     }) {
-      const [adminSubTab, setAdminSubTab] = useState('venue'); // 'venue' | 'members' | 'systems'
+      const [adminSubTab, setAdminSubTab] = useState('venue'); // 'venue' | 'members' | 'systems' | 'bugs'
+      const [bugFilterStatus, setBugFilterStatus] = useState('all'); // 'all' | 'open' | 'resolved'
       const [memberSearch, setMemberSearch] = useState('');
       const [contactEmailModal, setContactEmailModal] = useState(null); // { memberName, email }
       const [loadingEmailId, setLoadingEmailId] = useState(null);
@@ -4470,7 +4690,7 @@
                 </p>
               </div>
 
-              {/* 3 Clean Admin Sub-Tabs */}
+              {/* 4 Clean Admin Sub-Tabs */}
               <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
                 <button
                   type="button"
@@ -4504,6 +4724,29 @@
                 >
                   ⚙️ Game Systems
                 </button>
+                {(() => {
+                  const openBugCount = (bugReports || []).filter(r => r.status !== 'resolved').length;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setAdminSubTab('bugs')}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                        adminSubTab === 'bugs' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <span>🐞 Bug Reports</span>
+                      <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-extrabold ${
+                        adminSubTab === 'bugs'
+                          ? 'bg-slate-950/20 text-slate-950'
+                          : openBugCount > 0
+                            ? 'bg-rose-500/25 text-rose-300 border border-rose-500/40'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}>
+                        {openBugCount}
+                      </span>
+                    </button>
+                  );
+                })()}
               </div>
             </div>
           </div>
@@ -5285,6 +5528,178 @@
             </div>
           )}
 
+          {/* =============================================================== */}
+          {/* SUB-TAB 4: BUG REPORTS & FEEDBACK QUEUE                         */}
+          {/* =============================================================== */}
+          {adminSubTab === 'bugs' && (() => {
+            const allReports = bugReports || [];
+            const openCount = allReports.filter(r => r.status !== 'resolved').length;
+            const resolvedCount = allReports.filter(r => r.status === 'resolved').length;
+            const filteredReports = allReports.filter(r => {
+              if (bugFilterStatus === 'open') return r.status !== 'resolved';
+              if (bugFilterStatus === 'resolved') return r.status === 'resolved';
+              return true;
+            });
+
+            const formatReportDate = (iso) => {
+              if (!iso) return 'Unknown time';
+              const d = new Date(iso);
+              if (Number.isNaN(d.getTime())) return String(iso);
+              return d.toLocaleString('en-GB', {
+                day: '2-digit',
+                month: 'short',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit'
+              });
+            };
+
+            return (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-2">
+                      <span>🐞 Bug Reports &amp; Member Feedback</span>
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                        {openCount} Open
+                      </span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Review bug reports, mobile layout issues, and feature ideas submitted from the footer form.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex bg-slate-950 border border-slate-800 rounded-lg p-0.5 text-xs">
+                      {[
+                        { key: 'all', label: `All (${allReports.length})` },
+                        { key: 'open', label: `Open (${openCount})` },
+                        { key: 'resolved', label: `Resolved (${resolvedCount})` }
+                      ].map(opt => (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => setBugFilterStatus(opt.key)}
+                          className={`px-2.5 py-1 rounded-md font-bold transition ${
+                            bugFilterStatus === opt.key
+                              ? 'bg-slate-800 text-amber-300'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onRefreshBugReports}
+                      disabled={bugReportsLoading}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition disabled:opacity-50"
+                    >
+                      {bugReportsLoading ? 'Refreshing...' : '↻ Refresh'}
+                    </button>
+                  </div>
+                </div>
+
+                {filteredReports.length === 0 ? (
+                  <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400">
+                    {bugReportsLoading
+                      ? 'Loading bug reports...'
+                      : bugFilterStatus === 'open'
+                        ? 'No open bug reports right now. Everything is looking shipshape!'
+                        : 'No bug reports found for this filter.'}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredReports.map(report => {
+                      const isResolved = report.status === 'resolved';
+                      return (
+                        <div
+                          key={report.id}
+                          className={`rounded-xl border p-4 space-y-3 transition ${
+                            isResolved
+                              ? 'bg-slate-950/50 border-slate-800/80 opacity-85'
+                              : 'bg-slate-950 border-slate-800'
+                          }`}
+                        >
+                          <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                                  isResolved
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                }`}>
+                                  {isResolved ? '✅ Resolved' : '🟡 Open'}
+                                </span>
+                                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                                  {report.category || 'Bug / Something Broke'}
+                                </span>
+                                <span className="text-[11px] text-slate-400">
+                                  {formatReportDate(report.created_at)}
+                                </span>
+                              </div>
+                              <div className="text-xs text-slate-300">
+                                <span className="text-slate-500">Submitted by: </span>
+                                <span className="font-bold text-white">{report.reporter_name || 'Anonymous Member'}</span>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              {!isResolved ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onUpdateBugReportStatus(report, 'resolved')}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-xs font-bold transition"
+                                >
+                                  ✅ Mark Resolved
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => onUpdateBugReportStatus(report, 'open')}
+                                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-bold transition"
+                                >
+                                  Reopen
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onDeleteBugReport(report)}
+                                className="px-3 py-1.5 rounded-lg bg-rose-950/60 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-800/70 text-xs font-bold transition"
+                              >
+                                🗑️ Delete
+                              </button>
+                            </div>
+                          </div>
+
+                          <p className="text-xs sm:text-sm text-slate-100 whitespace-pre-wrap leading-relaxed bg-slate-900/90 border border-slate-800/80 rounded-lg p-3">
+                            {report.description}
+                          </p>
+
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-400 pt-1">
+                            <div>
+                              <span className="font-semibold text-slate-500">Context: </span>
+                              <span className="font-mono text-slate-300">{report.page_context || 'Not recorded'}</span>
+                            </div>
+                            {report.device_info && (
+                              <details className="text-slate-500">
+                                <summary className="cursor-pointer hover:text-slate-300 select-none">Device info</summary>
+                                <div className="mt-1 font-mono text-[10px] text-slate-400 break-all bg-slate-900/80 border border-slate-800 rounded p-2 max-w-xl">
+                                  {report.device_info}
+                                </div>
+                              </details>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* EPHEMERAL GDPR-SAFE CONTACT MEMBER MODAL */}
           {contactEmailModal && (
             <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
@@ -5326,6 +5741,412 @@
               </div>
             </div>
           )}
+        </div>
+      );
+    }
+
+    // --- COMPONENT: REPORT A BUG / FEEDBACK MODAL ---
+    function BugReportModal({ currentUser, activeTab, selectedNightLabel, onClose, onSubmit }) {
+      const [category, setCategory] = useState('Bug / Something Broke');
+      const [description, setDescription] = useState('');
+      const [reporterName, setReporterName] = useState(currentUser?.display_name || '');
+      const [submitting, setSubmitting] = useState(false);
+      const [errorMsg, setErrorMsg] = useState('');
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        setErrorMsg('');
+        if (!description.trim()) {
+          setErrorMsg('Please describe what happened or share your feedback.');
+          return;
+        }
+        setSubmitting(true);
+        const result = await onSubmit({
+          category,
+          description: description.trim(),
+          reporterName: reporterName.trim()
+        });
+        setSubmitting(false);
+        if (!result?.ok) {
+          setErrorMsg(result?.error || 'Could not submit your report. Please try again.');
+        }
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-lg font-bold text-white">🐞 Report a Bug / Feedback</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Spot something broken or have an idea for the club app? Send it straight to the committee.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close modal"
+                className="text-slate-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            {errorMsg && (
+              <div className="bg-rose-950/80 border border-rose-500/40 rounded-xl px-3.5 py-2.5 text-xs text-rose-200 font-semibold">
+                ⚠️ {errorMsg}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-400 mb-1.5">Category</label>
+                <select
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white focus:border-amber-500 outline-none"
+                >
+                  <option value="Bug / Something Broke">Bug / Something Broke</option>
+                  <option value="Mobile Layout Issue">Mobile Layout Issue</option>
+                  <option value="Login / Account Issue">Login / Account Issue</option>
+                  <option value="Feature Idea">Feature Idea</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-400 mb-1.5">
+                  Description <span className="text-rose-400">*</span>
+                </label>
+                <textarea
+                  required
+                  rows={4}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Tell us what happened, what you clicked, or what feature would help..."
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:border-amber-500 outline-none resize-y"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-400 mb-1.5">
+                  Your Name / Discord <span className="text-slate-500 font-normal normal-case">(optional)</span>
+                </label>
+                <input
+                  type="text"
+                  value={reporterName}
+                  onChange={(e) => setReporterName(e.target.value)}
+                  placeholder="e.g., Alex or @alex_40k (leave blank to submit anonymously)"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:border-amber-500 outline-none"
+                />
+              </div>
+
+              <div className="bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 text-[11px] text-slate-400">
+                <span className="font-semibold text-slate-300">Auto-attached context: </span>
+                Tab: {activeTab} | Night: {selectedNightLabel}
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow-lg shadow-amber-500/20 transition disabled:opacity-50"
+                >
+                  {submitting ? 'Submitting...' : '🐞 Send Report'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      );
+    }
+
+    // --- COMPONENT: CLUB MEMBERS DIRECTORY MODAL (STRICT UK GDPR — NO EMAILS) ---
+    function ClubMembersDirectoryModal({ users, currentUser, onSelectMember, onClose }) {
+      const [search, setSearch] = useState('');
+
+      const filteredMembers = useMemo(() => {
+        const sorted = [...(users || [])].sort((a, b) =>
+          String(a?.display_name || '').localeCompare(String(b?.display_name || ''))
+        );
+        const q = search.trim().toLowerCase();
+        if (!q) return sorted;
+        return sorted.filter(m => {
+          const nameMatch = String(m?.display_name || '').toLowerCase().includes(q);
+          const discordMatch = String(m?.discord_handle || '').toLowerCase().includes(q);
+          const armyMatch = Array.isArray(m?.saved_armies) && m.saved_armies.some(a =>
+            String(a?.systemName || '').toLowerCase().includes(q) ||
+            String(a?.factions || '').toLowerCase().includes(q)
+          );
+          return nameMatch || discordMatch || armyMatch;
+        });
+      }, [users, search]);
+
+      return (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-2xl w-full p-6 space-y-4 shadow-2xl max-h-[85vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3 shrink-0">
+              <div>
+                <h3 className="text-lg font-bold text-white">👥 Club Members Directory</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Browse club members, search by game system or faction, and click any member to view their public profile.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close directory"
+                className="text-slate-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="shrink-0">
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search by member name, Discord handle, game system, or faction..."
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm text-white placeholder-slate-500 focus:border-amber-500 outline-none"
+              />
+            </div>
+
+            <div className="overflow-y-auto custom-scrollbar space-y-2 pr-1 flex-1">
+              {filteredMembers.length === 0 ? (
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400">
+                  No club members match &ldquo;{search.trim()}&rdquo;.
+                </div>
+              ) : (
+                filteredMembers.map(member => {
+                  const isCommittee = member.role === 'committee_admin' || member.role === 'super_admin';
+                  const isMe = Boolean(currentUser && member.id === currentUser.id);
+                  const armies = Array.isArray(member.saved_armies) ? member.saved_armies : [];
+                  return (
+                    <button
+                      key={member.id}
+                      type="button"
+                      onClick={() => onSelectMember(member)}
+                      className="w-full text-left bg-slate-950 hover:bg-slate-800/80 border border-slate-800 hover:border-amber-500/40 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold text-white truncate">{member.display_name}</span>
+                          {isMe && (
+                            <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">
+                              You
+                            </span>
+                          )}
+                          <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
+                            isCommittee
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                              : 'bg-slate-800 text-slate-300 border-slate-700'
+                          }`}>
+                            {isCommittee ? 'Committee Admin' : 'Club Member'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                          {member.discord_handle ? (
+                            <span className="text-indigo-300 font-medium">Discord: {member.discord_handle}</span>
+                          ) : (
+                            <span>Email-only member</span>
+                          )}
+                          {armies.length > 0 && (
+                            <React.Fragment>
+                              <span className="text-slate-600">•</span>
+                              <span className="truncate text-slate-300">
+                                {armies.slice(0, 3).map(a => a.systemName).filter(Boolean).join(', ')}
+                                {armies.length > 3 ? ` +${armies.length - 3}` : ''}
+                              </span>
+                            </React.Fragment>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-bold text-amber-300">
+                          🏅 {member.attendance || 0} Nights
+                        </span>
+                        <span className="text-xs text-slate-400 font-semibold">View →</span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex items-center justify-between pt-3 border-t border-slate-800 text-[11px] text-slate-500 shrink-0">
+              <span>Showing {filteredMembers.length} of {(users || []).length} members (emails are never shown publicly).</span>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs transition"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // --- COMPONENT: PUBLIC MEMBER PROFILE VIEWER MODAL (STRICT UK GDPR) ---
+    function PublicMemberProfileModal({ member, isMe, activeLfgCount, onNotify, onClose }) {
+      const [copiedDiscord, setCopiedDiscord] = useState(false);
+
+      if (!member) return null;
+
+      const isCommittee = member.role === 'committee_admin' || member.role === 'super_admin';
+      const armies = Array.isArray(member.saved_armies)
+        ? member.saved_armies.filter(a => a && (a.systemName || a.factions))
+        : [];
+      const discordHandle = member.discord_handle ? String(member.discord_handle).trim() : '';
+
+      const handleCopyDiscord = async () => {
+        if (!discordHandle) return;
+        const formatted = discordHandle.startsWith('@') ? discordHandle : `@${discordHandle}`;
+        try {
+          await navigator.clipboard.writeText(formatted);
+          setCopiedDiscord(true);
+          onNotify(`Copied ${member.display_name}'s Discord handle (${formatted}) to clipboard!`);
+          setTimeout(() => setCopiedDiscord(false), 2500);
+        } catch (_err) {
+          onNotify(`Discord handle: ${formatted}`, 'info');
+        }
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
+            {/* Header: Display Name & Role Badge */}
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-4">
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xl font-extrabold text-white truncate">{member.display_name}</h3>
+                  {isMe && (
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">
+                      You
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                    isCommittee
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                      : 'bg-slate-800 text-slate-300 border-slate-700'
+                  }`}>
+                    {isCommittee ? '🛡️ Committee Admin' : '🎲 Club Member'}
+                  </span>
+                  {activeLfgCount > 0 && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      ⚔️ {activeLfgCount} Active LFG {activeLfgCount === 1 ? 'Notice' : 'Notices'}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close member profile"
+                className="text-slate-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Club Nights Attended Badge */}
+            <div className="bg-gradient-to-r from-amber-500/15 via-slate-950 to-slate-950 border border-amber-500/30 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="text-xl">🏅</span>
+                <div>
+                  <div className="text-sm font-extrabold text-amber-300">
+                    {member.attendance || 0} Club {(member.attendance || 0) === 1 ? 'Night' : 'Nights'} Attended
+                  </div>
+                  <div className="text-[11px] text-slate-400">Verified Thursday attendance record</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Games & Factions Played */}
+            <div className="space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                🎲 Games &amp; Factions Played
+              </div>
+              {armies.length === 0 ? (
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl px-4 py-3 text-xs text-slate-400 italic">
+                  No armies listed yet.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {armies.map((army, idx) => (
+                    <div
+                      key={idx}
+                      className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                    >
+                      <span className="text-xs font-bold text-amber-300">{army.systemName || 'Tabletop Game'}</span>
+                      <span className="text-xs text-slate-200">{army.factions || 'Any army / open to games'}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Contact via Discord Section (Strict UK GDPR: No Email Address Ever Shown) */}
+            <div className="space-y-2.5 bg-slate-950 border border-slate-800 rounded-xl p-4">
+              <div className="text-xs font-bold uppercase tracking-wider text-indigo-300">
+                💬 Contact via Discord
+              </div>
+              {discordHandle ? (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2">
+                    <span className="text-sm font-mono font-bold text-white truncate">
+                      {discordHandle.startsWith('@') ? discordHandle : `@${discordHandle}`}
+                    </span>
+                    <span className="text-[10px] font-semibold text-indigo-300 bg-indigo-500/15 border border-indigo-500/30 px-2 py-0.5 rounded-full shrink-0">
+                      Discord Handle
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCopyDiscord}
+                      className="flex-1 min-w-[160px] px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-bold transition"
+                    >
+                      {copiedDiscord ? '✓ Copied!' : '📋 Copy Discord Handle'}
+                    </button>
+                    <a
+                      href="https://discord.com/app"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 min-w-[140px] text-center px-3.5 py-2 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white text-xs font-bold shadow transition"
+                    >
+                      💬 Open Discord
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Email-only member — challenge them on the Find a Buddy board or join their open table to coordinate!
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-slate-800">
+              <span className="text-[10px] text-slate-500">UK GDPR-safe public club card</span>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       );
     }
