@@ -56,34 +56,50 @@
       return `${days[date.getUTCDay()]} ${date.getUTCDate()} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
     }
 
-    function getNextFourFortnightlyThursdays(existingNights) {
-      const validDates = (existingNights || [])
+    function getNextUpcomingThursdayIso() {
+      const today = parseIsoDateUTC(getTodayIsoDate());
+      const dayOfWeek = today.getUTCDay();
+      const daysUntilThursday = (4 - dayOfWeek + 7) % 7;
+      const nextThu = new Date(today.getTime() + daysUntilThursday * 86400000);
+      return formatIsoDateUTC(nextThu);
+    }
+
+    function getDefaultFortnightlyStartDate(existingNights) {
+      const todayIso = getTodayIsoDate();
+      const activeDates = (existingNights || [])
+        .filter(n => n && n.status !== 'cancelled')
         .map(n => n.event_date)
         .filter(d => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}/.test(d))
         .map(d => d.slice(0, 10))
         .sort();
 
-      let baseDate;
-      let startOffsetDays;
-
-      if (validDates.length > 0) {
-        baseDate = parseIsoDateUTC(validDates[validDates.length - 1]);
-        startOffsetDays = 14;
-      } else {
-        const today = parseIsoDateUTC(getTodayIsoDate());
-        const dayOfWeek = today.getUTCDay();
-        const daysUntilThursday = (4 - dayOfWeek + 7) % 7;
-        baseDate = new Date(today.getTime() + daysUntilThursday * 86400000);
-        startOffsetDays = 0;
+      if (activeDates.length > 0) {
+        const latest = parseIsoDateUTC(activeDates[activeDates.length - 1]);
+        if (latest) {
+          const candidate = new Date(latest.getTime() + 14 * 86400000);
+          const candidateIso = formatIsoDateUTC(candidate);
+          if (candidateIso >= todayIso) {
+            return candidateIso;
+          }
+        }
       }
 
-      return [0, 1, 2, 3].map(idx => {
-        const dt = new Date(baseDate.getTime() + (startOffsetDays + idx * 14) * 86400000);
+      return getNextUpcomingThursdayIso();
+    }
+
+    function buildFortnightlySchedule(startDateIso, sessionCount = 4, tablesPerNight = 12) {
+      const baseDate = parseIsoDateUTC(startDateIso);
+      if (!baseDate) return [];
+      const count = Math.max(1, Math.min(26, parseInt(sessionCount, 10) || 4));
+      const tables = Math.max(1, Math.min(50, parseInt(tablesPerNight, 10) || 12));
+
+      return Array.from({ length: count }, (_, idx) => {
+        const dt = new Date(baseDate.getTime() + idx * 14 * 86400000);
         return {
           club_id: CLUB_ID,
           event_date: formatIsoDateUTC(dt),
           label: formatClubNightLabelUTC(dt),
-          total_tables: 12,
+          total_tables: tables,
           notes: 'Fortnightly Club Night (7:00 PM - 10:30 PM)',
           status: 'active'
         };
@@ -112,7 +128,7 @@
       const [lfgPosts, setLfgPosts] = useState([]);
 
       // --- NAVIGATION & UI STATE ---
-      const [activeTab, setActiveTab] = useState('tables'); // 'tables' | 'lfg' | 'admin'
+      const [activeTab, setActiveTab] = useState('tables'); // 'tables' | 'lfg' | 'profile' | 'admin'
       const [loading, setLoading] = useState(true);
 
       // --- NOTIFICATION FEED ---
@@ -202,6 +218,7 @@
             isPasswordRecoveryRef.current = false;
             setIsPasswordRecoveryOpen(false);
             setAuthModalMode(prev => (prev === 'onboarding' ? null : prev));
+            setActiveTab(prev => (prev === 'profile' || prev === 'admin' ? 'tables' : prev));
           }
         });
 
@@ -254,9 +271,46 @@
         fetchInitialData();
       }, []);
 
+      // Lightweight re-fetch for club_nights (keeps UI responsive and updates selection cleanly)
+      const refreshClubNights = async (preferredNightId = null) => {
+        const { data, error } = await supabase
+          .from('club_nights')
+          .select('*')
+          .eq('club_id', CLUB_ID)
+          .order('event_date', { ascending: true });
+
+        if (error) {
+          showStatusNotice(`Could not refresh club nights: ${error.message}`, 'error');
+          return null;
+        }
+
+        const list = data || [];
+        setClubNights(list);
+
+        const activeList = list.filter(n => n.status !== 'cancelled');
+        const currentTodayIso = getTodayIsoDate();
+        const upcomingList = activeList.filter(n => !n.event_date || n.event_date >= currentTodayIso);
+        const pool = showArchivedNights && activeTab === 'admin' ? activeList : upcomingList;
+
+        setSelectedNightId(prev => {
+          if (preferredNightId && activeList.some(n => n.id === preferredNightId)) {
+            return preferredNightId;
+          }
+          if (prev && pool.some(n => n.id === prev)) {
+            return prev;
+          }
+          return (pool[0] || upcomingList[0] || activeList[0] || null)?.id || null;
+        });
+
+        return list;
+      };
+
       // 3. Load Bookings for Selected Night & Subscribe to Realtime
       const fetchBookings = async () => {
-        if (!selectedNightId) return;
+        if (!selectedNightId) {
+          setBookings([]);
+          return;
+        }
         const { data } = await supabase
           .from('table_bookings')
           .select(`
@@ -286,7 +340,11 @@
             if (data) setUsers(data);
           })
           .on('postgres_changes', { event: '*', schema: 'public', table: 'club_nights' }, async () => {
-            const { data } = await supabase.from('club_nights').select('*').order('event_date', { ascending: true });
+            const { data } = await supabase
+              .from('club_nights')
+              .select('*')
+              .eq('club_id', CLUB_ID)
+              .order('event_date', { ascending: true });
             if (data) setClubNights(data);
           })
           .subscribe();
@@ -748,18 +806,109 @@
         fetchBookings();
       };
 
-      const handleAdminMoveDate = async (nightId, newLabel, newNotes) => {
-        await supabase.from('club_nights').update({ label: newLabel, notes: newNotes }).eq('id', nightId);
-        fetchInitialData();
-        showStatusNotice(`Updated club night to "${newLabel}".`);
-        pushNotification('discord', '#club-announcements', `📢 DATE MOVE: Club night updated to ${newLabel}. Bookings transferred!`);
+      const handleAdminMoveDate = async (nightId, newEventDate, newLabel, newNotes) => {
+        if (!isAdmin) return { ok: false, error: 'Committee Admin permissions required.' };
+
+        const cleanDate = String(newEventDate || '').trim();
+        const cleanLabel = String(newLabel || '').trim();
+        const cleanNotes = String(newNotes || '').trim();
+
+        if (!cleanDate || !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+          const msg = 'Please select a valid calendar date.';
+          showStatusNotice(`Error updating date: ${msg}`, 'error');
+          return { ok: false, error: msg };
+        }
+        if (!cleanLabel) {
+          const msg = 'Please provide a display label for this club night.';
+          showStatusNotice(`Error updating date: ${msg}`, 'error');
+          return { ok: false, error: msg };
+        }
+
+        const { error } = await supabase
+          .from('club_nights')
+          .update({ event_date: cleanDate, label: cleanLabel, notes: cleanNotes })
+          .eq('id', nightId);
+
+        if (error) {
+          showStatusNotice(`Error updating date: ${error.message}`, 'error');
+          return { ok: false, error: error.message };
+        }
+
+        await refreshClubNights(nightId);
+        showStatusNotice(`Updated club night to "${cleanLabel}" (${cleanDate}).`);
+        pushNotification('discord', '#club-announcements', `📢 DATE MOVE: Club night updated to ${cleanLabel}. Bookings transferred!`);
+        return { ok: true };
       };
 
-      const handleAdminCancelDate = async (nightId) => {
-        await supabase.from('club_nights').update({ status: 'cancelled' }).eq('id', nightId);
-        await supabase.from('table_bookings').delete().eq('club_night_id', nightId);
-        fetchInitialData();
-        showStatusNotice('Club night cancelled and associated bookings cleared.');
+      const handleAdminCancelDate = (night) => {
+        if (!isAdmin || !night) return;
+        setConfirmDialog({
+          title: `Cancel / Delete "${night.label}"?`,
+          message: `This will delete all table bookings for ${night.label}${night.event_date ? ` (${night.event_date})` : ''} and remove this club night from the schedule. This action cannot be undone.`,
+          confirmLabel: 'Cancel / Delete Date',
+          tone: 'danger',
+          onConfirm: async () => {
+            setConfirmDialog(null);
+
+            const { data: nightBookings, error: fetchBookingsErr } = await supabase
+              .from('table_bookings')
+              .select('id')
+              .eq('club_night_id', night.id);
+
+            if (fetchBookingsErr) {
+              showStatusNotice(`Error checking bookings for date: ${fetchBookingsErr.message}`, 'error');
+              return;
+            }
+
+            const bookingIds = (nightBookings || []).map(b => b.id);
+            if (bookingIds.length > 0) {
+              const { error: playersDelErr } = await supabase
+                .from('booking_players')
+                .delete()
+                .in('booking_id', bookingIds);
+              if (playersDelErr) {
+                showStatusNotice(`Error removing seated players: ${playersDelErr.message}`, 'error');
+                return;
+              }
+            }
+
+            const { error: bookingsDelErr } = await supabase
+              .from('table_bookings')
+              .delete()
+              .eq('club_night_id', night.id);
+
+            if (bookingsDelErr) {
+              showStatusNotice(`Error deleting table bookings: ${bookingsDelErr.message}`, 'error');
+              return;
+            }
+
+            const { error: deleteNightErr } = await supabase
+              .from('club_nights')
+              .delete()
+              .eq('id', night.id);
+
+            if (deleteNightErr) {
+              const { error: cancelNightErr } = await supabase
+                .from('club_nights')
+                .update({ status: 'cancelled' })
+                .eq('id', night.id);
+
+              if (cancelNightErr) {
+                showStatusNotice(`Error deleting date: ${deleteNightErr.message}`, 'error');
+                return;
+              }
+            }
+
+            const refreshed = await refreshClubNights();
+            if (refreshed) {
+              const remainingActive = refreshed.filter(n => n.status !== 'cancelled' && n.id !== night.id);
+              const nextUpcoming = remainingActive.find(n => !n.event_date || n.event_date >= getTodayIsoDate());
+              setSelectedNightId((nextUpcoming || remainingActive[0] || null)?.id || null);
+            }
+            fetchBookings();
+            showStatusNotice(`Deleted "${night.label}" and cleared all associated bookings.`);
+          }
+        });
       };
 
       const handleUpdateUserRole = async (member, nextRole) => {
@@ -795,18 +944,95 @@
         );
       };
 
-      const handleGenerateFortnightlyThursdays = async () => {
-        if (!isAdmin) return;
-        const newNights = getNextFourFortnightlyThursdays(clubNights);
-        const { error } = await supabase.from('club_nights').insert(newNights);
+      const handleGenerateFortnightlySchedule = async ({ startDate, sessionCount, tablesPerNight }) => {
+        if (!isAdmin) return { ok: false, error: 'Committee Admin permissions required.' };
+        const newNights = buildFortnightlySchedule(startDate, sessionCount, tablesPerNight);
+        if (newNights.length === 0) {
+          const msg = 'Please select a valid starting date and at least 1 session.';
+          showStatusNotice(`Error generating schedule: ${msg}`, 'error');
+          return { ok: false, error: msg };
+        }
+
+        const { data: inserted, error } = await supabase
+          .from('club_nights')
+          .insert(newNights)
+          .select();
+
         if (error) {
-          showStatusNotice(`Could not generate club nights: ${error.message}`, 'error');
+          showStatusNotice(`Error generating fortnightly schedule: ${error.message}`, 'error');
+          return { ok: false, error: error.message };
+        }
+
+        await refreshClubNights(inserted?.[0]?.id || null);
+        showStatusNotice(
+          newNights.length === 1
+            ? `Generated 1 club night: ${newNights[0].label} (${newNights[0].total_tables} tables).`
+            : `Generated ${newNights.length} fortnightly sessions: ${newNights[0].label} through ${newNights[newNights.length - 1].label}.`
+        );
+        return { ok: true };
+      };
+
+      const handleSaveMyRoster = async (rawRoster) => {
+        if (!currentUser) {
+          openAuthModal('login');
+          return false;
+        }
+        const cleanedRoster = (Array.isArray(rawRoster) ? rawRoster : [])
+          .map(entry => ({
+            systemName: String(entry?.systemName || '').trim(),
+            factions: String(entry?.factions || '').trim()
+          }))
+          .filter(entry => entry.systemName.length > 0);
+
+        const { error } = await supabase
+          .from('profiles')
+          .update({ saved_armies: cleanedRoster })
+          .eq('id', currentUser.id);
+
+        if (error) {
+          showStatusNotice(`Could not save your roster: ${error.message}`, 'error');
+          return false;
+        }
+
+        setCurrentUser(prev => (prev ? { ...prev, saved_armies: cleanedRoster } : prev));
+        setUsers(prev => prev.map(u => (u.id === currentUser.id ? { ...u, saved_armies: cleanedRoster } : u)));
+        showStatusNotice(
+          cleanedRoster.length > 0
+            ? `Saved ${cleanedRoster.length} game ${cleanedRoster.length === 1 ? 'entry' : 'entries'} to your profile roster!`
+            : 'Cleared your saved Games & Factions roster.'
+        );
+        return true;
+      };
+
+      const handleToggleMyEmailAlerts = async () => {
+        if (!currentUser) return;
+        const next = !currentUser.email_notifications;
+        const { error } = await supabase
+          .from('profiles')
+          .update({ email_notifications: next })
+          .eq('id', currentUser.id);
+        if (error) {
+          showStatusNotice(`Could not update notification preference: ${error.message}`, 'error');
           return;
         }
-        await fetchInitialData();
-        showStatusNotice(
-          `Generated 4 fortnightly Thursdays: ${newNights[0].label} through ${newNights[newNights.length - 1].label}.`
-        );
+        setCurrentUser(prev => (prev ? { ...prev, email_notifications: next } : prev));
+        setUsers(prev => prev.map(u => (u.id === currentUser.id ? { ...u, email_notifications: next } : u)));
+        showStatusNotice(next ? 'Direct email alerts enabled.' : 'Direct email alerts muted.');
+      };
+
+      const requestDeleteOwnProfile = () => {
+        if (!currentUser) return;
+        setConfirmDialog({
+          title: 'Permanently Delete Your Account?',
+          message: 'Under UK GDPR Right of Erasure, this permanently deletes your club profile, saved roster, LFG posts, and active table seats. This action cannot be undone.',
+          confirmLabel: 'Delete My Account',
+          tone: 'danger',
+          onConfirm: async () => {
+            setConfirmDialog(null);
+            setIsProfileModalOpen(false);
+            await handleDeleteProfile(currentUser.id);
+          }
+        });
       };
 
       const handleDeleteProfile = async (userId) => {
@@ -878,7 +1104,7 @@
               </div>
 
               {/* Navigation Pills */}
-              <div className="flex items-center gap-2 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
+              <div className="flex flex-wrap items-center gap-2 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
                 <button
                   onClick={() => setActiveTab('tables')}
                   className={`px-4 py-2 rounded-lg text-sm font-semibold transition flex items-center gap-2 ${
@@ -902,6 +1128,17 @@
                     {activeLfgPosts.length}
                   </span>
                 </button>
+
+                {currentUser && (
+                  <button
+                    onClick={() => setActiveTab('profile')}
+                    className={`px-4 py-2 rounded-lg text-sm font-semibold transition flex items-center gap-2 ${
+                      activeTab === 'profile' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <span>👤 My Profile</span>
+                  </button>
+                )}
 
                 {isAdmin && (
                   <button
@@ -1457,7 +1694,27 @@
               </div>
             )}
 
-            {/* TAB 3: COMMITTEE ADMIN PORTAL */}
+            {/* TAB 3: MY PROFILE (ROSTER, MATCH HISTORY & ACCOUNT PRIVACY) */}
+            {activeTab === 'profile' && currentUser && (
+              <MyProfileView
+                user={currentUser}
+                systems={systems}
+                getUser={getUser}
+                todayIso={todayIso}
+                bookingsSnapshot={bookings}
+                onSaveRoster={handleSaveMyRoster}
+                onToggleEmailAlerts={handleToggleMyEmailAlerts}
+                onOpenTerms={() => setTermsPreviewOpen(true)}
+                onSignOut={() => supabase.auth.signOut()}
+                onDeleteSelf={requestDeleteOwnProfile}
+                onGoToLfg={() => {
+                  setActiveTab('lfg');
+                  setIsLfgModalOpen(true);
+                }}
+              />
+            )}
+
+            {/* TAB 4: COMMITTEE ADMIN PORTAL */}
             {activeTab === 'admin' && isAdmin && (
               <AdminPortal
                 allClubNights={clubNights}
@@ -1479,7 +1736,8 @@
                 onForceDeleteTable={handleAdminForceDeleteTable}
                 onKickPlayer={handleAdminKickPlayer}
                 onUpdateUserRole={handleUpdateUserRole}
-                onGenerateFortnightly={handleGenerateFortnightlyThursdays}
+                onGenerateFortnightly={handleGenerateFortnightlySchedule}
+                onRefreshClubNights={refreshClubNights}
                 onDeleteUser={(u) => {
                   setConfirmDialog({
                     title: `Delete Account for ${u.display_name}?`,
@@ -1544,6 +1802,7 @@
             <CreateLfgPostModal
               clubNights={upcomingClubNights}
               systems={systems}
+              savedArmies={Array.isArray(currentUser?.saved_armies) ? currentUser.saved_armies : []}
               onClose={() => setIsLfgModalOpen(false)}
               onSubmit={handleCreateLfgPost}
             />
@@ -1566,12 +1825,12 @@
             <UserProfileModal
               user={currentUser}
               onClose={() => setIsProfileModalOpen(false)}
-              onToggleEmailAlerts={async () => {
-                const next = !currentUser.email_notifications;
-                await supabase.from('profiles').update({ email_notifications: next }).eq('id', currentUser.id);
-                setCurrentUser(prev => ({ ...prev, email_notifications: next }));
+              onOpenFullProfile={() => {
+                setIsProfileModalOpen(false);
+                setActiveTab('profile');
               }}
-              onDeleteSelf={() => handleDeleteProfile(currentUser.id)}
+              onToggleEmailAlerts={handleToggleMyEmailAlerts}
+              onDeleteSelf={requestDeleteOwnProfile}
               onOpenTerms={() => setTermsPreviewOpen(true)}
               onSignOut={() => {
                 supabase.auth.signOut();
@@ -1900,27 +2159,65 @@
     }
 
     // --- COMPONENT: CREATE LFG MODAL ---
-    function CreateLfgPostModal({ clubNights, systems, onClose, onSubmit }) {
+    function CreateLfgPostModal({ clubNights, systems, savedArmies = [], onClose, onSubmit }) {
+      const normalizedSavedArmies = useMemo(() => (
+        Array.isArray(savedArmies)
+          ? savedArmies
+              .map(a => ({
+                systemName: String(a?.systemName || '').trim(),
+                factions: String(a?.factions || '').trim()
+              }))
+              .filter(a => a.systemName.length > 0)
+          : []
+      ), [savedArmies]);
+
       const [selectedNightIds, setSelectedNightIds] = useState([clubNights[0]?.id].filter(Boolean));
-      const [games, setGames] = useState([{ systemName: systems[0]?.name || '', factions: '' }]);
+      const [games, setGames] = useState(() => (
+        normalizedSavedArmies.length > 0
+          ? normalizedSavedArmies.map(a => ({ ...a }))
+          : [{ systemName: systems[0]?.name || '', factions: '' }]
+      ));
       const [vibe, setVibe] = useState('Friendly / Casual');
       const [notes, setNotes] = useState('');
+      const [profileNotice, setProfileNotice] = useState(
+        normalizedSavedArmies.length > 0
+          ? `Pre-filled ${normalizedSavedArmies.length} ${normalizedSavedArmies.length === 1 ? 'system' : 'systems'} from your saved profile roster. Feel free to tweak for this post.`
+          : ''
+      );
 
       const toggleNight = (id) => {
         setSelectedNightIds(prev => prev.includes(id) ? prev.filter(n => n !== id) : [...prev, id]);
       };
 
       const handleAddGameRow = () => {
-        setGames(prev => [...prev, { systemName: systems[1]?.name || systems[0]?.name, factions: '' }]);
+        setGames(prev => [...prev, { systemName: systems[1]?.name || systems[0]?.name || '', factions: '' }]);
+      };
+
+      const handleRemoveGameRow = (idx) => {
+        setGames(prev => {
+          const next = prev.filter((_, i) => i !== idx);
+          return next.length > 0 ? next : [{ systemName: systems[0]?.name || '', factions: '' }];
+        });
       };
 
       const handleGameChange = (idx, field, val) => {
         setGames(prev => prev.map((g, i) => i === idx ? { ...g, [field]: val } : g));
       };
 
+      const handleLoadFromProfile = () => {
+        if (normalizedSavedArmies.length === 0) {
+          setProfileNotice('No saved Games & Factions found in your profile yet. Add them in the My Profile tab!');
+          return;
+        }
+        setGames(normalizedSavedArmies.map(a => ({ ...a })));
+        setProfileNotice(`Loaded ${normalizedSavedArmies.length} ${normalizedSavedArmies.length === 1 ? 'entry' : 'entries'} from your profile roster.`);
+      };
+
+      const knownSystemNames = useMemo(() => new Set(systems.map(s => s.name)), [systems]);
+
       return (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-lg font-bold text-white">📌 Post Availability to "Find a Buddy"</h3>
               <button onClick={onClose} className="text-slate-400 hover:text-white text-sm">✕</button>
@@ -1942,17 +2239,52 @@
               </div>
 
               <div>
-                <div className="flex justify-between items-center mb-1.5">
+                <div className="flex flex-wrap justify-between items-center gap-2 mb-1.5">
                   <label className="text-xs font-bold uppercase text-slate-400">2. Systems & Factions</label>
-                  <button type="button" onClick={handleAddGameRow} className="text-xs text-amber-400 font-bold hover:underline">+ Add System</button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleLoadFromProfile}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-amber-300 font-bold transition"
+                    >
+                      📋 Load from My Profile
+                    </button>
+                    <button type="button" onClick={handleAddGameRow} className="text-xs text-amber-400 font-bold hover:underline">+ Add System</button>
+                  </div>
                 </div>
+                {profileNotice && (
+                  <div className="mb-2 text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1.5">
+                    {profileNotice}
+                  </div>
+                )}
                 <div className="space-y-2">
                   {games.map((g, idx) => (
-                    <div key={idx} className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-slate-950 p-2.5 rounded-xl border border-slate-800">
-                      <select value={g.systemName} onChange={(e) => handleGameChange(idx, 'systemName', e.target.value)} className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white">
+                    <div key={idx} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-slate-950 p-2.5 rounded-xl border border-slate-800">
+                      <select
+                        value={g.systemName}
+                        onChange={(e) => handleGameChange(idx, 'systemName', e.target.value)}
+                        className="sm:w-44 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      >
+                        {g.systemName && !knownSystemNames.has(g.systemName) && (
+                          <option value={g.systemName}>{g.systemName}</option>
+                        )}
                         {systems.map(s => <option key={s.id} value={s.name}>{s.name}</option>)}
                       </select>
-                      <input type="text" placeholder="Factions (e.g. Space Marines)" value={g.factions} onChange={(e) => handleGameChange(idx, 'factions', e.target.value)} className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white" />
+                      <input
+                        type="text"
+                        placeholder="Factions (e.g. Space Marines 2000pts)"
+                        value={g.factions}
+                        onChange={(e) => handleGameChange(idx, 'factions', e.target.value)}
+                        className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveGameRow(idx)}
+                        title="Remove system row"
+                        className="px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/60 border border-slate-800 hover:border-rose-800 text-slate-400 hover:text-rose-300 text-xs font-bold transition shrink-0"
+                      >
+                        ✕
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -1976,7 +2308,15 @@
 
             <div className="flex justify-end gap-3 pt-3 border-t border-slate-800">
               <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold">Cancel</button>
-              <button onClick={() => onSubmit({ availableNightIds: selectedNightIds, games, vibe, notes })} className="px-5 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs shadow-lg">
+              <button
+                onClick={() => onSubmit({
+                  availableNightIds: selectedNightIds,
+                  games: games.filter(g => g.systemName && g.systemName.trim().length > 0),
+                  vibe,
+                  notes
+                })}
+                className="px-5 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs shadow-lg"
+              >
                 Post to Notice Board
               </button>
             </div>
@@ -2024,7 +2364,7 @@
     }
 
     // --- COMPONENT: USER PROFILE & PRIVACY MODAL ---
-    function UserProfileModal({ user, onClose, onToggleEmailAlerts, onDeleteSelf, onOpenTerms, onSignOut }) {
+    function UserProfileModal({ user, onClose, onOpenFullProfile, onToggleEmailAlerts, onDeleteSelf, onOpenTerms, onSignOut }) {
       return (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
@@ -2051,6 +2391,16 @@
               </div>
             </div>
 
+            {onOpenFullProfile && (
+              <button
+                type="button"
+                onClick={onOpenFullProfile}
+                className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 transition"
+              >
+                🎲 Manage My Games, Factions & Match History
+              </button>
+            )}
+
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 flex items-center justify-between">
               <div>
                 <div className="text-xs font-bold text-white">Direct Notifications</div>
@@ -2069,11 +2419,562 @@
                 <button onClick={onSignOut} className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold">
                   Sign Out
                 </button>
-                <button onClick={() => { if (confirm('Permanently delete your profile and all data?')) onDeleteSelf(); }} className="px-3 py-1.5 rounded-xl bg-rose-950/60 text-rose-300 text-xs font-bold">
+                <button onClick={onDeleteSelf} className="px-3 py-1.5 rounded-xl bg-rose-950/60 text-rose-300 text-xs font-bold">
                   🗑️ Delete
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      );
+    }
+
+    // --- COMPONENT: DEDICATED MY PROFILE TAB (ROSTER, MATCH HISTORY & ACCOUNT PRIVACY) ---
+    function MyProfileView({
+      user,
+      systems,
+      getUser,
+      todayIso,
+      bookingsSnapshot,
+      onSaveRoster,
+      onToggleEmailAlerts,
+      onOpenTerms,
+      onSignOut,
+      onDeleteSelf,
+      onGoToLfg
+    }) {
+      const normalizeArmies = (list) => (
+        Array.isArray(list)
+          ? list
+              .map(a => ({
+                systemName: String(a?.systemName || '').trim(),
+                factions: String(a?.factions || '').trim()
+              }))
+              .filter(a => a.systemName.length > 0 || a.factions.length > 0)
+          : []
+      );
+
+      const [rosterRows, setRosterRows] = useState(() => normalizeArmies(user?.saved_armies));
+      const [savingRoster, setSavingRoster] = useState(false);
+      const [hasUnsavedRoster, setHasUnsavedRoster] = useState(false);
+
+      const [historyRows, setHistoryRows] = useState([]);
+      const [historyLoading, setHistoryLoading] = useState(true);
+      const [historyError, setHistoryError] = useState('');
+
+      useEffect(() => {
+        setRosterRows(normalizeArmies(user?.saved_armies));
+        setHasUnsavedRoster(false);
+      }, [user?.id, user?.saved_armies]);
+
+      const knownSystemNames = useMemo(() => new Set(systems.map(s => s.name)), [systems]);
+
+      const handleAddRosterRow = () => {
+        const defaultSystem = systems[0]?.name || '';
+        setRosterRows(prev => [...prev, { systemName: defaultSystem, factions: '' }]);
+        setHasUnsavedRoster(true);
+      };
+
+      const handleUpdateRosterRow = (idx, field, value) => {
+        setRosterRows(prev => prev.map((row, i) => (i === idx ? { ...row, [field]: value } : row)));
+        setHasUnsavedRoster(true);
+      };
+
+      const handleRemoveRosterRow = (idx) => {
+        setRosterRows(prev => prev.filter((_, i) => i !== idx));
+        setHasUnsavedRoster(true);
+      };
+
+      const handleSaveRosterClick = async () => {
+        setSavingRoster(true);
+        const ok = await onSaveRoster(rosterRows);
+        setSavingRoster(false);
+        if (ok) {
+          setHasUnsavedRoster(false);
+        }
+      };
+
+      const fetchMatchHistory = async () => {
+        if (!user?.id) return;
+        setHistoryLoading(true);
+        setHistoryError('');
+
+        const { data, error } = await supabase
+          .from('booking_players')
+          .select(`
+            id,
+            attended,
+            invite_status,
+            booking_id,
+            booking:table_bookings(
+              id,
+              table_number,
+              game_notes,
+              status,
+              game_system:game_systems(name),
+              club_night:club_nights(label, event_date, status),
+              players:booking_players(id, guest_name, player_id, is_guest)
+            )
+          `)
+          .eq('player_id', user.id);
+
+        if (!error && Array.isArray(data)) {
+          setHistoryRows(data);
+          setHistoryLoading(false);
+          return;
+        }
+
+        // Defensive 2-step fallback in case PostgREST restricts nested self-referential joins
+        const { data: mySeats, error: seatsErr } = await supabase
+          .from('booking_players')
+          .select('id, attended, invite_status, booking_id')
+          .eq('player_id', user.id);
+
+        if (seatsErr) {
+          setHistoryError(seatsErr.message || 'Could not load your match history.');
+          setHistoryRows([]);
+          setHistoryLoading(false);
+          return;
+        }
+
+        const bookingIds = [...new Set((mySeats || []).map(s => s.booking_id).filter(Boolean))];
+        if (bookingIds.length === 0) {
+          setHistoryRows([]);
+          setHistoryLoading(false);
+          return;
+        }
+
+        const { data: bookingsData, error: bErr } = await supabase
+          .from('table_bookings')
+          .select(`
+            id,
+            table_number,
+            game_notes,
+            status,
+            game_system:game_systems(name),
+            club_night:club_nights(label, event_date, status),
+            players:booking_players(id, guest_name, player_id, is_guest)
+          `)
+          .in('id', bookingIds);
+
+        if (bErr) {
+          setHistoryError(bErr.message || 'Could not load booking details for match history.');
+          setHistoryRows([]);
+          setHistoryLoading(false);
+          return;
+        }
+
+        const bookingMap = new Map((bookingsData || []).map(b => [b.id, b]));
+        const merged = (mySeats || []).map(seat => ({
+          ...seat,
+          booking: bookingMap.get(seat.booking_id) || null
+        }));
+        setHistoryRows(merged);
+        setHistoryLoading(false);
+      };
+
+      useEffect(() => {
+        fetchMatchHistory();
+      }, [user?.id, bookingsSnapshot]);
+
+      const { upcomingGames, pastGames } = useMemo(() => {
+        const valid = (historyRows || []).filter(row => (
+          row?.booking &&
+          row.booking.status !== 'cancelled' &&
+          row.booking.club_night?.status !== 'cancelled'
+        ));
+
+        const upcoming = [];
+        const past = [];
+
+        valid.forEach(row => {
+          const eventDate = row.booking?.club_night?.event_date || '';
+          if (eventDate && eventDate < todayIso) {
+            past.push(row);
+          } else {
+            upcoming.push(row);
+          }
+        });
+
+        upcoming.sort((a, b) => {
+          const da = a.booking?.club_night?.event_date || '9999-99-99';
+          const db = b.booking?.club_night?.event_date || '9999-99-99';
+          if (da !== db) return da.localeCompare(db);
+          return (a.booking?.table_number || 0) - (b.booking?.table_number || 0);
+        });
+
+        past.sort((a, b) => {
+          const da = a.booking?.club_night?.event_date || '';
+          const db = b.booking?.club_night?.event_date || '';
+          if (da !== db) return db.localeCompare(da);
+          return (a.booking?.table_number || 0) - (b.booking?.table_number || 0);
+        });
+
+        return { upcomingGames: upcoming, pastGames: past };
+      }, [historyRows, todayIso]);
+
+      const formatOpponentsList = (booking) => {
+        const coPlayers = (booking?.players || []).filter(p => !(p.player_id === user.id && !p.is_guest));
+        if (coPlayers.length === 0) return 'Open seat — waiting for opponent';
+        const names = coPlayers.map(p => {
+          if (p.is_guest) {
+            const label = p.guest_name || 'Guest';
+            return label.toLowerCase().includes('(guest)') ? label : `${label} (Guest)`;
+          }
+          return p.guest_name || getUser(p.player_id)?.display_name || 'Club Member';
+        });
+        return `vs. ${names.join(', ')}`;
+      };
+
+      const renderMatchRow = (row, isPast) => {
+        const booking = row.booking;
+        const nightLabel = booking?.club_night?.label || 'Scheduled Club Night';
+        const systemName = booking?.game_system?.name || 'Tabletop Game';
+        const isPendingChallenge = booking?.status === 'pending_challenge';
+        const attended = Boolean(row.attended);
+
+        return (
+          <div
+            key={row.id}
+            className="bg-slate-950 border border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:border-slate-700 transition"
+          >
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-extrabold text-amber-400">📅 {nightLabel}</span>
+                <span className="text-[11px] font-mono bg-slate-900 border border-slate-800 text-slate-300 px-2 py-0.5 rounded">
+                  Table #{booking?.table_number ?? '—'}
+                </span>
+                <span className="text-xs font-bold text-white">{systemName}</span>
+              </div>
+
+              {booking?.game_notes && (
+                <p className="text-xs text-slate-400 break-words">{booking.game_notes}</p>
+              )}
+
+              <div className="text-xs text-slate-300 font-medium">
+                ⚔️ {formatOpponentsList(booking)}
+              </div>
+            </div>
+
+            <div className="shrink-0 flex sm:flex-col items-end gap-1.5">
+              {isPast ? (
+                attended ? (
+                  <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                    ✅ Attended
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700">
+                    Played / Unmarked
+                  </span>
+                )
+              ) : isPendingChallenge ? (
+                <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                  ⏳ Challenge Pending
+                </span>
+              ) : (
+                <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40">
+                  📅 Scheduled
+                </span>
+              )}
+            </div>
+          </div>
+        );
+      };
+
+      return (
+        <div className="space-y-6">
+          {/* Header Banner */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-xl font-extrabold text-white">👤 {user.display_name}</h2>
+                {user.discord_handle && (
+                  <span className="text-xs bg-[#5865F2]/20 text-[#8fa1ff] border border-[#5865F2]/40 px-2 py-0.5 rounded-lg font-semibold">
+                    {user.discord_handle}
+                  </span>
+                )}
+                <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-lg border ${
+                  user.role === 'committee_admin' || user.role === 'super_admin'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                }`}>
+                  {user.role === 'committee_admin' || user.role === 'super_admin' ? 'Committee Admin' : 'Club Member'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-1">
+                Manage your tabletop systems &amp; armies, track upcoming &amp; past games, and control your UK GDPR privacy settings.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-center">
+                <div className="text-lg font-extrabold text-amber-400 leading-none">🏅 {user.attendance || 0}</div>
+                <div className="text-[10px] text-slate-400 uppercase font-bold mt-1">Nights Attended</div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-center">
+                <div className="text-lg font-extrabold text-sky-400 leading-none">{upcomingGames.length}</div>
+                <div className="text-[10px] text-slate-400 uppercase font-bold mt-1">Upcoming</div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-center">
+                <div className="text-lg font-extrabold text-emerald-400 leading-none">{rosterRows.length}</div>
+                <div className="text-[10px] text-slate-400 uppercase font-bold mt-1">Saved Armies</div>
+              </div>
+            </div>
+          </div>
+
+          {/* Top Grid: Saved Games & Factions + Account & Privacy */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+            {/* CARD 1: MY GAMES & FACTIONS ROSTER BUILDER */}
+            <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                <div>
+                  <h3 className="text-base font-extrabold text-white">🎲 My Games &amp; Factions</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Save the tabletop games and armies you play. They will automatically pre-fill whenever you post to Find a Buddy (LFG).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAddRosterRow}
+                  className="shrink-0 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-bold text-xs transition"
+                >
+                  + Add Game / Faction
+                </button>
+              </div>
+
+              {rosterRows.length === 0 ? (
+                <div className="bg-slate-950 border border-dashed border-slate-800 rounded-xl p-6 text-center space-y-3">
+                  <p className="text-xs text-slate-400">
+                    You haven&apos;t added any games or factions to your personal roster yet.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleAddRosterRow}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition"
+                  >
+                    + Add Your First Game System
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {rosterRows.map((row, idx) => (
+                    <div
+                      key={idx}
+                      className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl p-3"
+                    >
+                      <select
+                        value={row.systemName}
+                        onChange={(e) => handleUpdateRosterRow(idx, 'systemName', e.target.value)}
+                        className="sm:w-52 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
+                      >
+                        {!row.systemName && <option value="">Select Game System...</option>}
+                        {row.systemName && !knownSystemNames.has(row.systemName) && (
+                          <option value={row.systemName}>{row.systemName}</option>
+                        )}
+                        {systems.map(s => (
+                          <option key={s.id} value={s.name}>{s.name}</option>
+                        ))}
+                      </select>
+
+                      <input
+                        type="text"
+                        placeholder="e.g. Death Guard (2000pts) or Iron Sultanate (700 Ducats)"
+                        value={row.factions}
+                        onChange={(e) => handleUpdateRosterRow(idx, 'factions', e.target.value)}
+                        className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRosterRow(idx)}
+                        title="Remove row"
+                        className="px-2.5 py-2 rounded-lg bg-slate-900 hover:bg-rose-950/60 border border-slate-800 hover:border-rose-800 text-slate-400 hover:text-rose-300 text-xs font-bold transition shrink-0"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
+                <div className="text-[11px] text-slate-400">
+                  {hasUnsavedRoster ? (
+                    <span className="text-amber-300 font-semibold">● Unsaved roster changes</span>
+                  ) : (
+                    <span>Synced with Find a Buddy auto-fill</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onGoToLfg}
+                    className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition"
+                  >
+                    ⚔️ Post to Find a Buddy
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingRoster}
+                    onClick={handleSaveRosterClick}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 transition"
+                  >
+                    {savingRoster ? 'Saving...' : '💾 Save My Roster'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* CARD 2: ACCOUNT & PRIVACY (UK GDPR) */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+              <div className="border-b border-slate-800 pb-3">
+                <h3 className="text-base font-extrabold text-white">🔒 Account &amp; Privacy</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  UK GDPR data minimisation &amp; notification preferences.
+                </p>
+              </div>
+
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Display Name</span>
+                  <span className="font-bold text-white truncate">{user.display_name}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Discord Handle</span>
+                  <span className="font-bold text-indigo-400 truncate">{user.discord_handle || 'Not linked'}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">T&amp;Cs Accepted</span>
+                  <span className="font-semibold text-slate-200">{formatShortDate(user.terms_accepted_at)}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Stored Credentials</span>
+                  <span className="text-emerald-400 font-semibold">Encrypted (Supabase Auth)</span>
+                </div>
+              </div>
+
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-bold text-white">Direct Email Alerts</div>
+                  <div className="text-[11px] text-slate-400">Challenge alerts &amp; table transfers.</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onToggleEmailAlerts}
+                  className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                    user.email_notifications
+                      ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                      : 'bg-slate-800 hover:bg-slate-700 text-rose-300 border border-slate-700'
+                  }`}
+                >
+                  {user.email_notifications ? '🔔 Active' : '🔕 Muted'}
+                </button>
+              </div>
+
+              <div className="space-y-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={onOpenTerms}
+                  className="w-full py-2 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-amber-400 text-xs font-semibold transition"
+                >
+                  📜 View T&amp;Cs &amp; UK GDPR Notice
+                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={onSignOut}
+                    className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition"
+                  >
+                    Sign Out
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onDeleteSelf}
+                    className="py-2 rounded-xl bg-rose-950/60 hover:bg-rose-900/70 border border-rose-800/60 text-rose-300 text-xs font-bold transition"
+                  >
+                    🗑️ Delete Account
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* CARD 3: PERSONAL MATCH HISTORY LOG */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-white">📜 Personal Match History Log</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Every table you&apos;ve booked or joined across upcoming and past club nights.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={fetchMatchHistory}
+                disabled={historyLoading}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-200 font-bold text-xs transition"
+              >
+                {historyLoading ? 'Loading...' : '🔄 Refresh Log'}
+              </button>
+            </div>
+
+            {historyError && (
+              <div className="bg-rose-950/40 border border-rose-700/60 rounded-xl p-3 text-xs text-rose-200">
+                {historyError}
+              </div>
+            )}
+
+            {historyLoading ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                Loading your upcoming and past club games...
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* UPCOMING BOOKED GAMES */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-sky-400">
+                      📅 Upcoming Booked Games
+                    </h4>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                      {upcomingGames.length}
+                    </span>
+                  </div>
+
+                  {upcomingGames.length === 0 ? (
+                    <div className="bg-slate-950 border border-dashed border-slate-800 rounded-xl p-5 text-center text-xs text-slate-500">
+                      No upcoming tables booked yet. Head to Book a Table or Find a Buddy to lock in your next game!
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {upcomingGames.map(row => renderMatchRow(row, false))}
+                    </div>
+                  )}
+                </div>
+
+                {/* PAST GAMES PLAYED */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-emerald-400">
+                      🏆 Past Games Played
+                    </h4>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      {pastGames.length}
+                    </span>
+                  </div>
+
+                  {pastGames.length === 0 ? (
+                    <div className="bg-slate-950 border border-dashed border-slate-800 rounded-xl p-5 text-center text-xs text-slate-500">
+                      Your completed Thursday club night games will appear here once past nights wrap up.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {pastGames.map(row => renderMatchRow(row, true))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       );
@@ -3012,6 +3913,7 @@
       onKickPlayer,
       onUpdateUserRole,
       onGenerateFortnightly,
+      onRefreshClubNights,
       onDeleteUser,
       onNotify,
       onRefresh
@@ -3020,23 +3922,48 @@
       const [memberSearch, setMemberSearch] = useState('');
       const [contactEmailModal, setContactEmailModal] = useState(null); // { memberName, email }
       const [loadingEmailId, setLoadingEmailId] = useState(null);
-      const [generatingThursdays, setGeneratingThursdays] = useState(false);
 
+      // Game Systems form
       const [newSysName, setNewSysName] = useState('');
       const [newSysChannel, setNewSysChannel] = useState('#arrange-a-game-');
+
+      // Single Custom Club Night form
       const [newNightDate, setNewNightDate] = useState('');
       const [newNightLabel, setNewNightLabel] = useState('');
       const [newNightTables, setNewNightTables] = useState(12);
+      const [newNightNotes, setNewNightNotes] = useState('Fortnightly Club Night (7:00 PM - 10:30 PM)');
+      const [addingSingleNight, setAddingSingleNight] = useState(false);
+      const [singleNightError, setSingleNightError] = useState('');
 
+      // Selected Night Venue Date Controls
+      const [editDate, setEditDate] = useState(selectedNight?.event_date?.slice(0, 10) || '');
       const [editLabel, setEditLabel] = useState(selectedNight?.label || '');
       const [editNotes, setEditNotes] = useState(selectedNight?.notes || '');
+      const [savingDate, setSavingDate] = useState(false);
+      const [dateControlError, setDateControlError] = useState('');
+
+      // Configurable Fortnightly Schedule Generator
+      const [genStartDate, setGenStartDate] = useState(() => getDefaultFortnightlyStartDate(allClubNights));
+      const [genCount, setGenCount] = useState(4);
+      const [genTables, setGenTables] = useState(12);
+      const [generatingSchedule, setGeneratingSchedule] = useState(false);
+      const [genError, setGenError] = useState('');
+      const hasCustomGenStartRef = useRef(false);
 
       useEffect(() => {
         if (selectedNight) {
-          setEditLabel(selectedNight.label);
-          setEditNotes(selectedNight.notes);
+          setEditDate(selectedNight.event_date ? String(selectedNight.event_date).slice(0, 10) : '');
+          setEditLabel(selectedNight.label || '');
+          setEditNotes(selectedNight.notes || '');
+          setDateControlError('');
         }
-      }, [selectedNight]);
+      }, [selectedNight?.id, selectedNight?.event_date, selectedNight?.label, selectedNight?.notes]);
+
+      useEffect(() => {
+        if (!hasCustomGenStartRef.current) {
+          setGenStartDate(getDefaultFortnightlyStartDate(allClubNights));
+        }
+      }, [allClubNights]);
 
       const matrixRows = Array.from({ length: selectedNight?.total_tables || 12 }, (_, i) => {
         const tableNum = i + 1;
@@ -3058,7 +3985,18 @@
         );
       }, [users, memberSearch]);
 
-      const nextFourPreview = useMemo(() => getNextFourFortnightlyThursdays(allClubNights), [allClubNights]);
+      const existingActiveDateSet = useMemo(() => (
+        new Set(
+          (allClubNights || [])
+            .filter(n => n && n.status !== 'cancelled' && n.event_date)
+            .map(n => String(n.event_date).slice(0, 10))
+        )
+      ), [allClubNights]);
+
+      const schedulePreview = useMemo(
+        () => buildFortnightlySchedule(genStartDate, genCount, genTables),
+        [genStartDate, genCount, genTables]
+      );
 
       const handleCopyText = async (text, label) => {
         try {
@@ -3108,8 +4046,30 @@
         onRefresh();
       };
 
+      const handleEditDateChange = (isoDate) => {
+        setEditDate(isoDate);
+        setDateControlError('');
+        const parsed = parseIsoDateUTC(isoDate);
+        if (parsed) {
+          setEditLabel(formatClubNightLabelUTC(parsed));
+        }
+      };
+
+      const handleSaveMoveDate = async (e) => {
+        if (e) e.preventDefault();
+        if (!selectedNight) return;
+        setDateControlError('');
+        setSavingDate(true);
+        const result = await onMoveDate(selectedNight.id, editDate, editLabel, editNotes);
+        setSavingDate(false);
+        if (!result?.ok) {
+          setDateControlError(`Error updating date: ${result?.error || 'Could not save changes.'}`);
+        }
+      };
+
       const handleDateInputChange = (isoDate) => {
         setNewNightDate(isoDate);
+        setSingleNightError('');
         const parsed = parseIsoDateUTC(isoDate);
         if (parsed) {
           setNewNightLabel(formatClubNightLabelUTC(parsed));
@@ -3118,30 +4078,73 @@
 
       const handleAddNight = async (e) => {
         e.preventDefault();
-        if (!newNightLabel.trim()) return;
-        const eventDateToUse = newNightDate || getTodayIsoDate();
-        const { error } = await supabase.from('club_nights').insert([{
-          club_id: CLUB_ID,
-          event_date: eventDateToUse,
-          label: newNightLabel.trim(),
-          total_tables: Number(newNightTables) || 12,
-          notes: 'Fortnightly Club Night (7:00 PM - 10:30 PM)',
-          status: 'active'
-        }]);
-        if (error) {
-          onNotify(`Could not add club night: ${error.message}`, 'error');
+        setSingleNightError('');
+
+        const cleanDate = String(newNightDate || '').trim();
+        const cleanLabel = String(newNightLabel || '').trim();
+        const cleanNotes = String(newNightNotes || '').trim() || 'Fortnightly Club Night (7:00 PM - 10:30 PM)';
+
+        if (!cleanDate || !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+          setSingleNightError('Please select a calendar date.');
           return;
         }
+        if (!cleanLabel) {
+          setSingleNightError('Please enter a label for this club night.');
+          return;
+        }
+
+        setAddingSingleNight(true);
+        const { data: inserted, error } = await supabase
+          .from('club_nights')
+          .insert([{
+            club_id: CLUB_ID,
+            event_date: cleanDate,
+            label: cleanLabel,
+            total_tables: Math.max(1, Math.min(50, parseInt(newNightTables, 10) || 12)),
+            notes: cleanNotes,
+            status: 'active'
+          }])
+          .select();
+        setAddingSingleNight(false);
+
+        if (error) {
+          const msg = `Could not add club night: ${error.message}`;
+          setSingleNightError(msg);
+          onNotify(msg, 'error');
+          return;
+        }
+
         setNewNightDate('');
         setNewNightLabel('');
-        onNotify(`Added club night "${newNightLabel.trim()}".`);
-        onRefresh();
+        setNewNightTables(12);
+        setNewNightNotes('Fortnightly Club Night (7:00 PM - 10:30 PM)');
+        if (onRefreshClubNights) {
+          await onRefreshClubNights(inserted?.[0]?.id || null);
+        } else {
+          onRefresh();
+        }
+        onNotify(`Added club night "${cleanLabel}" (${cleanDate}).`);
       };
 
-      const handleGenerateClick = async () => {
-        setGeneratingThursdays(true);
-        await onGenerateFortnightly();
-        setGeneratingThursdays(false);
+      const handleGenerateClick = async (e) => {
+        if (e) e.preventDefault();
+        setGenError('');
+        if (!genStartDate || !/^\d{4}-\d{2}-\d{2}$/.test(genStartDate)) {
+          setGenError('Please choose a valid starting date.');
+          return;
+        }
+        setGeneratingSchedule(true);
+        const result = await onGenerateFortnightly({
+          startDate: genStartDate,
+          sessionCount: genCount,
+          tablesPerNight: genTables
+        });
+        setGeneratingSchedule(false);
+        if (!result?.ok) {
+          setGenError(`Error generating schedule: ${result?.error || 'Could not insert dates.'}`);
+        } else {
+          hasCustomGenStartRef.current = false;
+        }
       };
 
       return (
@@ -3218,13 +4221,13 @@
                         const isPast = n.event_date && n.event_date < todayIso;
                         return (
                           <option key={n.id} value={n.id}>
-                            {n.label}{isPast ? ' (Archived)' : ''}
+                            {n.label}{n.event_date ? ` (${n.event_date})` : ''}{isPast ? ' [Archived]' : ''}
                           </option>
                         );
                       })}
                     </select>
                   ) : (
-                    <span className="text-xs text-slate-400 italic">No upcoming club nights — toggle archived nights or generate new Thursdays.</span>
+                    <span className="text-xs text-slate-400 italic">No upcoming club nights — use the schedule generator below or toggle archived nights.</span>
                   )}
                 </div>
 
@@ -3242,37 +4245,86 @@
                 </label>
               </div>
 
-              {/* VENUE DATE CONTROLS */}
+              {/* VENUE DATE CONTROLS (EDIT REAL EVENT_DATE, LABEL, NOTES OR DELETE/CANCEL) */}
               {selectedNight && (
-                <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <form onSubmit={handleSaveMoveDate} className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-base font-bold text-amber-400">📅 Venue Date Controls for &quot;{selectedNight.label}&quot;</h3>
+                        {selectedNight.event_date && (
+                          <span className="px-2 py-0.5 rounded bg-slate-950 text-slate-300 border border-slate-800 text-[11px] font-mono">
+                            {String(selectedNight.event_date).slice(0, 10)}
+                          </span>
+                        )}
                         {selectedNight.event_date && selectedNight.event_date < todayIso && (
                           <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[10px] font-bold uppercase">
                             Archived
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-slate-400">Moving a date transfers all bookings and alerts affected players.</p>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Pick a new calendar date to reschedule — label updates automatically (and stays editable). Moving transfers all bookings.
+                      </p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => { if (confirm(`CANCEL ${selectedNight.label}?`)) onCancelDate(selectedNight.id); }}
-                      className="px-4 py-2 rounded-xl bg-rose-950/70 hover:bg-rose-800 text-rose-300 hover:text-white border border-rose-800 text-xs font-bold transition"
+                      onClick={() => onCancelDate(selectedNight)}
+                      className="shrink-0 px-4 py-2 rounded-xl bg-rose-950/70 hover:bg-rose-800 text-rose-300 hover:text-white border border-rose-800 text-xs font-bold transition"
                     >
-                      🚨 Cancel Date
+                      🗑️ Cancel / Delete This Date
                     </button>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
-                    <input type="text" value={editLabel} onChange={(e) => setEditLabel(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
-                    <input type="text" value={editNotes} onChange={(e) => setEditNotes(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
-                    <button type="button" onClick={() => onMoveDate(selectedNight.id, editLabel, editNotes)} className="py-2 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition">
-                      🔄 Save / Move Date
-                    </button>
+
+                  {dateControlError && (
+                    <div className="bg-rose-950/60 border border-rose-700/70 rounded-xl px-3.5 py-2.5 text-xs text-rose-200 font-semibold">
+                      {dateControlError}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 pt-1 items-end">
+                    <div className="lg:col-span-3 space-y-1">
+                      <label className="block text-[11px] font-bold uppercase text-slate-400">Calendar Date</label>
+                      <input
+                        type="date"
+                        required
+                        value={editDate}
+                        onChange={(e) => handleEditDateChange(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <div className="lg:col-span-3 space-y-1">
+                      <label className="block text-[11px] font-bold uppercase text-slate-400">Display Label</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="e.g. Thu 17 Dec 2026"
+                        value={editLabel}
+                        onChange={(e) => setEditLabel(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <div className="lg:col-span-4 space-y-1">
+                      <label className="block text-[11px] font-bold uppercase text-slate-400">Session Notes</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Fortnightly Club Night (7:00 PM - 10:30 PM)"
+                        value={editNotes}
+                        onChange={(e) => setEditNotes(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <div className="lg:col-span-2">
+                      <button
+                        type="submit"
+                        disabled={savingDate}
+                        className="w-full py-2 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 transition whitespace-nowrap"
+                      >
+                        {savingDate ? 'Saving...' : '🔄 Save / Move Date'}
+                      </button>
+                    </div>
                   </div>
-                </div>
+                </form>
               )}
 
               {/* 12-TABLE ATTENDANCE & MODERATION MATRIX */}
@@ -3367,6 +4419,197 @@
                   </div>
                 </div>
               )}
+
+              {/* SCHEDULE CREATION: FORTNIGHTLY GENERATOR + SINGLE CUSTOM DATE CREATOR */}
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+                {/* SMART FORTNIGHTLY SCHEDULE GENERATOR */}
+                <form onSubmit={handleGenerateClick} className="lg:col-span-2 bg-slate-900 border border-amber-500/35 rounded-2xl p-5 space-y-4">
+                  <div>
+                    <h3 className="text-base font-bold text-amber-400">📅 Fortnightly Schedule Generator</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Pick an exact anchor Starting Date to generate consecutive fortnightly club nights (+0, +14, +28, +42 days...).
+                    </p>
+                  </div>
+
+                  {genError && (
+                    <div className="bg-rose-950/60 border border-rose-700/70 rounded-xl px-3.5 py-2.5 text-xs text-rose-200 font-semibold">
+                      {genError}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold uppercase text-slate-400">Starting Date</label>
+                      <input
+                        type="date"
+                        required
+                        value={genStartDate}
+                        onChange={(e) => {
+                          hasCustomGenStartRef.current = true;
+                          setGenStartDate(e.target.value);
+                          setGenError('');
+                        }}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold uppercase text-slate-400">Number of Sessions</label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="26"
+                        required
+                        value={genCount}
+                        onChange={(e) => setGenCount(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold uppercase text-slate-400">Tables per Night</label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="50"
+                        required
+                        value={genTables}
+                        onChange={(e) => setGenTables(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+
+                  {schedulePreview.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Preview ({schedulePreview.length} {schedulePreview.length === 1 ? 'Session' : 'Sessions'} to Insert)
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                        {schedulePreview.map((n, idx) => {
+                          const alreadyExists = existingActiveDateSet.has(n.event_date);
+                          return (
+                            <div
+                              key={idx}
+                              className={`rounded-xl p-2.5 text-xs border ${
+                                alreadyExists
+                                  ? 'bg-amber-950/30 border-amber-600/50'
+                                  : 'bg-slate-950/80 border-slate-800'
+                              }`}
+                            >
+                              <div className="font-bold text-white flex items-center justify-between gap-1">
+                                <span className="truncate">{n.label}</span>
+                                <span className="text-[10px] text-slate-500 font-mono">+{idx * 14}d</span>
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-0.5 font-mono">
+                                {n.event_date} • {n.total_tables} tables
+                              </div>
+                              {alreadyExists && (
+                                <div className="text-[10px] text-amber-300 font-semibold mt-1">
+                                  Already scheduled
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hasCustomGenStartRef.current = false;
+                        setGenStartDate(getDefaultFortnightlyStartDate(allClubNights));
+                        setGenCount(4);
+                        setGenTables(12);
+                        setGenError('');
+                      }}
+                      className="text-xs text-slate-400 hover:text-amber-300 font-semibold transition"
+                    >
+                      ↺ Reset to Recommended Anchor Date
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={generatingSchedule || schedulePreview.length === 0}
+                      className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 transition"
+                    >
+                      {generatingSchedule ? 'Generating...' : '➕ Generate Fortnightly Schedule'}
+                    </button>
+                  </div>
+                </form>
+
+                {/* SINGLE CUSTOM DATE CREATOR */}
+                <form onSubmit={handleAddNight} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3.5">
+                  <div>
+                    <h4 className="text-base font-bold text-white">🗓️ Add Single Club Night</h4>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Add a one-off Saturday mega-battle, tournament, or rescheduled session with a real calendar date.
+                    </p>
+                  </div>
+
+                  {singleNightError && (
+                    <div className="bg-rose-950/60 border border-rose-700/70 rounded-xl px-3 py-2 text-xs text-rose-200 font-semibold">
+                      {singleNightError}
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold uppercase text-slate-400">Calendar Date</label>
+                      <input
+                        type="date"
+                        required
+                        value={newNightDate}
+                        onChange={(e) => handleDateInputChange(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold uppercase text-slate-400">Display Label</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="e.g. Sat 19 Dec 2026 — Mega-Battle"
+                        value={newNightLabel}
+                        onChange={(e) => setNewNightLabel(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="col-span-1 space-y-1">
+                        <label className="block text-[11px] font-bold uppercase text-slate-400">Tables</label>
+                        <input
+                          type="number"
+                          min="1"
+                          max="50"
+                          required
+                          value={newNightTables}
+                          onChange={(e) => setNewNightTables(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div className="col-span-2 space-y-1">
+                        <label className="block text-[11px] font-bold uppercase text-slate-400">Session Notes</label>
+                        <input
+                          type="text"
+                          placeholder="Hours / Event Info"
+                          value={newNightNotes}
+                          onChange={(e) => setNewNightNotes(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={addingSingleNight}
+                    className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 disabled:opacity-60 text-white text-xs font-bold transition"
+                  >
+                    {addingSingleNight ? 'Adding Date...' : '➕ Add Single Club Night'}
+                  </button>
+                </form>
+              </div>
             </div>
           )}
 
@@ -3513,40 +4756,11 @@
           )}
 
           {/* =============================================================== */}
-          {/* SUB-TAB 3: GAME SYSTEMS & SCHEDULE AUTOMATION                   */}
+          {/* SUB-TAB 3: GAME SYSTEMS & DISCORD ROUTING                       */}
           {/* =============================================================== */}
           {adminSubTab === 'systems' && (
             <div className="space-y-6">
-              {/* Recurring Fortnightly Thursday Generator */}
-              <div className="bg-slate-900 border border-amber-500/35 rounded-2xl p-5 space-y-4">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  <div>
-                    <h3 className="text-base font-bold text-amber-400">📅 Recurring Fortnightly Thursday Generator</h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      Automatically schedules the next 4 fortnightly club nights (+14, +28, +42, +56 days after the latest scheduled date), with 12 tables each.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={generatingThursdays}
-                    onClick={handleGenerateClick}
-                    className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 transition shrink-0"
-                  >
-                    {generatingThursdays ? 'Generating...' : '➕ Generate Next 4 Fortnightly Thursdays'}
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
-                  {nextFourPreview.map((n, idx) => (
-                    <div key={idx} className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 text-xs">
-                      <div className="font-bold text-white">{n.label}</div>
-                      <div className="text-[11px] text-slate-400 mt-0.5 font-mono">{n.event_date} • 12 tables</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Manual Add System & Add Single Club Night Forms */}
+              {/* Manual Add Game System & Quick Jump to Venue Scheduling */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <form onSubmit={handleAddSystem} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
                   <h4 className="text-sm font-bold text-white">➕ Add Game System &amp; Discord Route</h4>
@@ -3557,15 +4771,21 @@
                   <button type="submit" className="w-full py-2 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold transition">Add System</button>
                 </form>
 
-                <form onSubmit={handleAddNight} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
-                  <h4 className="text-sm font-bold text-white">📅 Unlock / Add Single Club Night Date</h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <input type="date" value={newNightDate} onChange={(e) => handleDateInputChange(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
-                    <input type="text" required placeholder="e.g. Thu 7 Jan 2027" value={newNightLabel} onChange={(e) => setNewNightLabel(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
-                    <input type="number" min="1" max="50" value={newNightTables} onChange={(e) => setNewNightTables(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white" />
+                <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 flex flex-col justify-between gap-3">
+                  <div>
+                    <h4 className="text-sm font-bold text-amber-400">📅 Club Night Schedule &amp; Fortnightly Generator</h4>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Edit calendar dates, delete/cancel nights, generate fortnightly schedules from an anchor date, or add custom one-off sessions inside Venue &amp; Tables.
+                    </p>
                   </div>
-                  <button type="submit" className="w-full py-2 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold transition">Add Date</button>
-                </form>
+                  <button
+                    type="button"
+                    onClick={() => setAdminSubTab('venue')}
+                    className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition"
+                  >
+                    Open Venue &amp; Schedule Tools →
+                  </button>
+                </div>
               </div>
 
               {/* Active Game Systems Reference List */}
