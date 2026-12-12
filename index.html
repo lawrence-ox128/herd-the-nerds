@@ -4,19 +4,34 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Herd the Nerds — Club Night & Table Allocations</title>
+  <link rel="icon" type="image/jpeg" href="/logo-icon.jpg" />
+  <link rel="apple-touch-icon" href="/logo-icon.jpg" />
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="theme-color" content="#0B4F9F" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
-    body { background-color: #0f172a; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    :root {
+      --htn-bg: #0A0E17;
+      --htn-surface: #131A29;
+      --htn-blue: #0B4F9F;
+      --htn-blue-hover: #1464C4;
+      --htn-red: #C8191E;
+      --htn-red-hover: #E0242A;
+      --htn-gold: #E8B931;
+    }
+    body { background-color: #0A0E17; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .bg-slate-950 { background-color: #0A0E17 !important; }
+    .bg-slate-900 { background-color: #131A29 !important; }
     .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
-    .custom-scrollbar::-webkit-scrollbar-track { background: #1e293b; }
-    .custom-scrollbar::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
+    .custom-scrollbar::-webkit-scrollbar-track { background: #131A29; }
+    .custom-scrollbar::-webkit-scrollbar-thumb { background: #0B4F9F; border-radius: 3px; }
   </style>
 </head>
-<body class="min-h-screen bg-slate-950 text-slate-100 selection:bg-amber-500 selection:text-slate-950">
+<body class="min-h-screen bg-[#0A0E17] text-slate-100 selection:bg-[#E8B931] selection:text-[#0A0E17]">
   <div id="root"></div>
 
   <script type="text/babel">
@@ -114,6 +129,74 @@
       return `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
     }
 
+    function escapeIcsText(value) {
+      return String(value || '')
+        .replace(/\\/g, '\\\\')
+        .replace(/\r?\n/g, '\\n')
+        .replace(/,/g, '\\,')
+        .replace(/;/g, '\\;');
+    }
+
+    function downloadCalendarEvent({ title, dateStr, description = '', location = 'Herd the Nerds Club Night' }) {
+      const cleanDate = String(dateStr || '').trim().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+        return false;
+      }
+      const yyyymmdd = cleanDate.replace(/-/g, '');
+      const nowUtc = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+      const slug = String(title || 'club-night')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40) || 'club-night';
+
+      const icsLines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//Herd the Nerds//Club Night Scheduler//EN',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        'BEGIN:VEVENT',
+        `UID:htn-${yyyymmdd}-${slug}-${Date.now()}@herdthenerds.club`,
+        `DTSTAMP:${nowUtc}`,
+        `DTSTART:${yyyymmdd}T190000`,
+        `DTEND:${yyyymmdd}T223000`,
+        `SUMMARY:${escapeIcsText(title)}`,
+        `DESCRIPTION:${escapeIcsText(description)}`,
+        `LOCATION:${escapeIcsText(location)}`,
+        'END:VEVENT',
+        'END:VCALENDAR'
+      ];
+
+      const blob = new Blob([icsLines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${slug}-${cleanDate}.ics`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return true;
+    }
+
+    function formatRelativePostedTime(createdAt) {
+      if (!createdAt) return '';
+      const postedDate = new Date(createdAt);
+      if (isNaN(postedDate.getTime())) return '';
+
+      const now = new Date();
+      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      const startOfPosted = new Date(postedDate.getFullYear(), postedDate.getMonth(), postedDate.getDate()).getTime();
+      const diffDays = Math.floor((startOfToday - startOfPosted) / 86400000);
+
+      if (diffDays <= 0) return 'Posted today';
+      if (diffDays < 7) return `Posted ${diffDays}d ago`;
+      if (diffDays < 28) return `Posted ${Math.floor(diffDays / 7)}w ago`;
+      const diffMonths = Math.max(1, Math.floor(diffDays / 30));
+      return `Posted ${diffMonths}mo ago`;
+    }
+
     function App() {
       // --- AUTH & USER PROFILE ---
       const [session, setSession] = useState(null);
@@ -146,6 +229,8 @@
       const [isBookModalOpen, setIsBookModalOpen] = useState(false);
       const [editingBooking, setEditingBooking] = useState(null);
       const [isLfgModalOpen, setIsLfgModalOpen] = useState(false);
+      const [editingLfgPost, setEditingLfgPost] = useState(null);
+      const [myNextUpcomingGame, setMyNextUpcomingGame] = useState(null); // { booking, night }
       const [challengeTargetPost, setChallengeTargetPost] = useState(null);
       const [cancelModalBooking, setCancelModalBooking] = useState(null);
       const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
@@ -156,6 +241,7 @@
       const [showArchivedNights, setShowArchivedNights] = useState(false);
       const [termsPreviewOpen, setTermsPreviewOpen] = useState(false);
       const [isBugReportModalOpen, setIsBugReportModalOpen] = useState(false);
+      const [isContactModalOpen, setIsContactModalOpen] = useState(false);
       const [isMembersDirectoryOpen, setIsMembersDirectoryOpen] = useState(false);
       const [viewingMemberProfile, setViewingMemberProfile] = useState(null);
       const [bugReports, setBugReports] = useState([]);
@@ -525,6 +611,35 @@
         return { ok: true };
       };
 
+      const handleSubmitContactMessage = async ({ message, senderName }) => {
+        const cleanMessage = String(message || '').trim();
+        if (!cleanMessage) {
+          return { ok: false, error: 'Please write a message for the committee before sending.' };
+        }
+        const { error } = await supabase.from('bug_reports').insert([{
+          club_id: currentUser?.club_id || CLUB_ID,
+          reporter_id: currentUser?.id || null,
+          reporter_name: String(senderName || '').trim() || 'Anonymous Member',
+          category: 'General Enquiry / Contact Us',
+          description: cleanMessage,
+          page_context: `Contact Us | Tab: ${activeTab} | Night: ${selectedNight?.label || 'None'}`,
+          device_info: navigator.userAgent,
+          status: 'open'
+        }]);
+
+        if (error) {
+          showStatusNotice(`Could not send message: ${error.message}`, 'error');
+          return { ok: false, error: error.message };
+        }
+
+        if (isAdmin) {
+          fetchBugReports();
+        }
+        setIsContactModalOpen(false);
+        showStatusNotice('Message sent! The Herd the Nerds Committee will see it in their inbox.');
+        return { ok: true };
+      };
+
       const handleUpdateBugReportStatus = async (report, nextStatus) => {
         if (!isAdmin || !report?.id) return;
         const { error } = await supabase
@@ -600,6 +715,111 @@
           b.players?.some(p => p.player_id === currentUser.id && p.invite_status === 'invited_challenged')
         );
       }, [bookings, currentUser]);
+
+      // Track current user's very next upcoming club night game (for "Your Table Tonight / Next Game" banner)
+      useEffect(() => {
+        let cancelled = false;
+        const loadMyNextUpcomingGame = async () => {
+          if (!currentUser?.id || upcomingClubNights.length === 0) {
+            if (!cancelled) setMyNextUpcomingGame(null);
+            return;
+          }
+
+          const upcomingIds = upcomingClubNights.map(n => n.id);
+          const { data: mySeats } = await supabase
+            .from('booking_players')
+            .select('booking_id')
+            .eq('player_id', currentUser.id)
+            .eq('is_guest', false);
+
+          const bookingIds = [...new Set((mySeats || []).map(s => s.booking_id).filter(Boolean))];
+          if (bookingIds.length === 0) {
+            if (!cancelled) setMyNextUpcomingGame(null);
+            return;
+          }
+
+          const { data: myBookings } = await supabase
+            .from('table_bookings')
+            .select(`
+              *,
+              game_system:game_systems(name, discord_channel),
+              players:booking_players(*)
+            `)
+            .in('id', bookingIds)
+            .in('club_night_id', upcomingIds)
+            .neq('status', 'cancelled');
+
+          if (cancelled) return;
+          if (!Array.isArray(myBookings) || myBookings.length === 0) {
+            setMyNextUpcomingGame(null);
+            return;
+          }
+
+          const enriched = myBookings
+            .map(b => ({ booking: b, night: clubNightsById.get(String(b.club_night_id)) }))
+            .filter(item => item.night && item.night.status !== 'cancelled')
+            .sort((a, b) => {
+              const da = String(a.night.event_date || '9999-99-99');
+              const db = String(b.night.event_date || '9999-99-99');
+              if (da !== db) return da.localeCompare(db);
+              return (a.booking.table_number || 0) - (b.booking.table_number || 0);
+            });
+
+          setMyNextUpcomingGame(enriched[0] || null);
+        };
+
+        loadMyNextUpcomingGame();
+        return () => { cancelled = true; };
+      }, [currentUser?.id, bookings, upcomingClubNights, clubNightsById]);
+
+      const formatCoPlayersList = (booking) => {
+        if (!booking || !currentUser) return 'Open seat — waiting for opponent';
+        const coPlayers = (booking.players || []).filter(p => !(p.player_id === currentUser.id && !p.is_guest));
+        if (coPlayers.length === 0) return 'Open seat — waiting for opponent';
+        return coPlayers.map(p => {
+          if (p.is_guest) return p.guest_name || 'Guest';
+          return p.guest_name || getUser(p.player_id)?.display_name || 'Club Member';
+        }).join(', ');
+      };
+
+      const handleAddBookingToCalendar = (booking, nightObj) => {
+        if (!booking || !nightObj?.event_date) {
+          showStatusNotice('This club night does not have a valid calendar date yet.', 'error');
+          return;
+        }
+        const sysName = booking.game_system?.name || 'Club Game';
+        const coPlayers = formatCoPlayersList(booking);
+        const notesLine = booking.game_notes ? `\nNotes: ${booking.game_notes}` : '';
+        const ok = downloadCalendarEvent({
+          title: `Herd the Nerds: ${sysName} (Table #${booking.table_number})`,
+          dateStr: nightObj.event_date,
+          description: `Club Night: ${nightObj.label}\nTable #${booking.table_number} — ${sysName}\nPlayers: ${coPlayers}${notesLine}`,
+          location: 'Herd the Nerds Club Night'
+        });
+        if (ok) {
+          showStatusNotice(`Downloaded calendar invite for Table #${booking.table_number} (${nightObj.label}).`);
+        } else {
+          showStatusNotice('Could not generate calendar file for this date.', 'error');
+        }
+      };
+
+      const myTableBannerInfo = useMemo(() => {
+        if (!currentUser) return null;
+        const onSelected = selectedNight
+          ? currentNightBookings.find(b => b.players?.some(p => p.player_id === currentUser.id && !p.is_guest))
+          : null;
+        if (onSelected && selectedNight) {
+          return { booking: onSelected, night: selectedNight, isSelectedNight: true };
+        }
+        if (myNextUpcomingGame?.booking && myNextUpcomingGame?.night) {
+          return {
+            booking: myNextUpcomingGame.booking,
+            night: myNextUpcomingGame.night,
+            isSelectedNight: selectedNight?.id === myNextUpcomingGame.night.id
+          };
+        }
+        return null;
+      }, [currentUser, selectedNight, currentNightBookings, myNextUpcomingGame]);
 
       // --- ACTIONS: TABLE BOOKINGS ---
       const handleCreateTableBooking = async (formData) => {
@@ -909,15 +1129,91 @@
         pushNotification('discord', channel, `⚔️ CHALLENGE: ${currentUser.display_name} challenged ${challengee.display_name} to ${systemName} on Table #${nextTableNum}!`);
       };
 
+      // Auto-clear a booked club_night_id from active LFG posts (updates if dates remain, deletes if empty)
+      const clearBookedDateFromLfgPosts = async (userIds, clubNightId) => {
+        const cleanUserIds = [...new Set((userIds || []).filter(Boolean))];
+        if (cleanUserIds.length === 0 || !clubNightId) return { clearedCount: 0 };
+
+        const { data: matchingPosts, error: fetchErr } = await supabase
+          .from('lfg_posts')
+          .select('*')
+          .in('user_id', cleanUserIds);
+
+        if (fetchErr || !Array.isArray(matchingPosts)) return { clearedCount: 0 };
+
+        const targetIdStr = String(clubNightId);
+        let clearedCount = 0;
+
+        for (const post of matchingPosts) {
+          const currentIds = Array.isArray(post.available_night_ids) ? post.available_night_ids : [];
+          if (!currentIds.some(id => String(id) === targetIdStr)) continue;
+
+          const remainingIds = currentIds.filter(id => String(id) !== targetIdStr);
+          if (remainingIds.length > 0) {
+            const { error: updErr } = await supabase
+              .from('lfg_posts')
+              .update({ available_night_ids: remainingIds })
+              .eq('id', post.id);
+            if (!updErr) {
+              clearedCount += 1;
+              setLfgPosts(prev => prev.map(p => (p.id === post.id ? { ...p, available_night_ids: remainingIds } : p)));
+            }
+          } else {
+            const { error: delErr } = await supabase
+              .from('lfg_posts')
+              .delete()
+              .eq('id', post.id);
+            if (!delErr) {
+              clearedCount += 1;
+              setLfgPosts(prev => prev.filter(p => p.id !== post.id));
+            }
+          }
+        }
+
+        if (clearedCount > 0) {
+          const { data: refreshed } = await supabase
+            .from('lfg_posts')
+            .select('*')
+            .order('created_at', { ascending: false });
+          if (Array.isArray(refreshed)) setLfgPosts(refreshed);
+        }
+
+        return { clearedCount };
+      };
+
       const handleRespondToChallenge = async (bookingId, accept) => {
         if (accept) {
+          let targetBooking = bookings.find(b => b.id === bookingId);
+          if (!targetBooking) {
+            const { data: bRow } = await supabase
+              .from('table_bookings')
+              .select('id, club_night_id, host_id, table_number')
+              .eq('id', bookingId)
+              .maybeSingle();
+            targetBooking = bRow || null;
+          }
+
           await supabase.from('table_bookings').update({ status: 'confirmed' }).eq('id', bookingId);
           await supabase.from('booking_players')
             .update({ invite_status: 'confirmed' })
             .eq('booking_id', bookingId)
             .eq('player_id', currentUser.id);
+
+          // Auto-clear the booked club night from the challenged player's (and host's if permitted) LFG post
+          const nightId = targetBooking?.club_night_id;
+          const { clearedCount } = await clearBookedDateFromLfgPosts(
+            [currentUser?.id, targetBooking?.host_id].filter(Boolean),
+            nightId
+          );
+          const nightLabel = clubNightsById.get(String(nightId))?.label;
+          if (clearedCount > 0 && nightLabel) {
+            showStatusNotice(`Challenge accepted! Removed ${nightLabel} from your active Find a Buddy notice.`);
+          } else {
+            showStatusNotice('Challenge accepted! Your table is now confirmed.');
+          }
         } else {
           await supabase.from('table_bookings').delete().eq('id', bookingId);
+          showStatusNotice('Challenge declined and pending table released.', 'info');
         }
         fetchBookings();
       };
@@ -925,6 +1221,7 @@
       const handleCreateLfgPost = async (postData) => {
         if (!currentUser?.id) {
           setIsLfgModalOpen(false);
+          setEditingLfgPost(null);
           openAuthModal('login');
           return { ok: false, error: 'Please log in before posting your availability.' };
         }
@@ -988,7 +1285,70 @@
         }
 
         setIsLfgModalOpen(false);
+        setEditingLfgPost(null);
         showStatusNotice('Your availability notice is now live on the Find a Buddy board!');
+        return { ok: true, data };
+      };
+
+      const handleUpdateLfgPost = async (postId, postData) => {
+        if (!currentUser?.id || !postId) {
+          return { ok: false, error: 'Unable to update this notice right now.' };
+        }
+
+        const selectedNightIds = Array.isArray(postData?.availableNightIds)
+          ? postData.availableNightIds.filter(Boolean)
+          : [];
+        if (selectedNightIds.length === 0) {
+          const msg = 'Please select at least one available club night date.';
+          showStatusNotice(`Failed to update notice: ${msg}`, 'error');
+          return { ok: false, error: msg };
+        }
+
+        const cleanedGames = (Array.isArray(postData?.games) ? postData.games : [])
+          .map(g => ({
+            systemName: String(g?.systemName || '').trim(),
+            factions: String(g?.factions || '').trim()
+          }))
+          .filter(g => g.systemName.length > 0);
+
+        if (cleanedGames.length === 0) {
+          const msg = 'Please include at least one game system.';
+          showStatusNotice(`Failed to update notice: ${msg}`, 'error');
+          return { ok: false, error: msg };
+        }
+
+        const updatedFields = {
+          available_night_ids: selectedNightIds,
+          games: cleanedGames,
+          vibe: String(postData?.vibe || 'Friendly / Casual').trim(),
+          notes: String(postData?.notes || '').trim()
+        };
+
+        const { data, error } = await supabase
+          .from('lfg_posts')
+          .update(updatedFields)
+          .eq('id', postId)
+          .select()
+          .single();
+
+        if (error) {
+          showStatusNotice(`Failed to update notice: ${error.message}`, 'error');
+          return { ok: false, error: error.message };
+        }
+
+        setLfgPosts(prev => prev.map(p => (p.id === postId ? (data || { ...p, ...updatedFields }) : p)));
+
+        const { data: refreshedPosts } = await supabase
+          .from('lfg_posts')
+          .select('*')
+          .order('created_at', { ascending: false });
+        if (Array.isArray(refreshedPosts)) {
+          setLfgPosts(refreshedPosts);
+        }
+
+        setIsLfgModalOpen(false);
+        setEditingLfgPost(null);
+        showStatusNotice('Updated your Find a Buddy notice!');
         return { ok: true, data };
       };
 
@@ -1275,18 +1635,23 @@
 
       if (loading) {
         return (
-          <div className="min-h-screen flex items-center justify-center bg-slate-950 text-amber-400 font-bold">
-            Connecting to Herd the Nerds Live Database...
+          <div className="min-h-screen flex flex-col items-center justify-center gap-4 bg-[#0A0E17] text-[#E8B931] font-bold">
+            <img
+              src="/logo.png"
+              alt="Herd the Nerds Crest"
+              className="h-20 w-auto object-contain drop-shadow-[0_2px_8px_rgba(232,185,49,0.25)] animate-pulse"
+            />
+            <span>Connecting to Herd the Nerds Live Database...</span>
           </div>
         );
       }
 
       return (
-        <div className="min-h-screen flex flex-col">
+        <div className="min-h-screen flex flex-col bg-[#0A0E17]">
           {/* TARGETED DISCORD & EMAIL OUTBOUND FEED */}
-          <div className="bg-slate-900/95 border-b border-slate-800 px-4 py-2 text-xs">
+          <div className="bg-[#131A29]/95 border-b border-slate-800/90 px-4 py-2 text-xs">
             <div className="max-w-7xl mx-auto flex items-center gap-3 overflow-x-auto custom-scrollbar">
-              <div className="flex items-center gap-1.5 shrink-0 text-xs font-semibold text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2.5 py-1 rounded-md">
+              <div className="flex items-center gap-1.5 shrink-0 text-xs font-semibold text-[#E8B931] bg-[#E8B931]/10 border border-[#E8B931]/30 px-2.5 py-1 rounded-md">
                 <span>📡 Smart Outbound Router (Per-System Discord + Email)</span>
               </div>
               {notificationFeed[0] && (
@@ -1294,7 +1659,7 @@
                   <span className="text-slate-500 font-mono">[{notificationFeed[0].time}]</span>
                   <span className={`px-2 py-0.5 rounded font-bold text-[11px] ${
                     notificationFeed[0].type === 'discord'
-                      ? 'bg-[#5865F2]/20 text-[#5865F2] border border-[#5865F2]/40'
+                      ? 'bg-[#5865F2]/20 text-[#8FA1FF] border border-[#5865F2]/40'
                       : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                   }`}>
                     {notificationFeed[0].target}
@@ -1306,33 +1671,35 @@
           </div>
 
           {/* MAIN HEADER */}
-          <header className="bg-slate-900 border-b border-slate-800 sticky top-0 z-20">
-            <div className="max-w-7xl mx-auto px-4 py-4 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center text-slate-950 font-black text-xl shadow-lg shadow-amber-500/20">
-                  🦬
-                </div>
+          <header className="bg-[#131A29] border-b border-[#E8B931]/25 sticky top-0 z-20 shadow-lg shadow-black/30">
+            <div className="max-w-7xl mx-auto px-4 py-3.5 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <img
+                  src="/logo.png"
+                  alt="Herd the Nerds Crest"
+                  className="h-11 w-auto object-contain drop-shadow-[0_2px_8px_rgba(232,185,49,0.25)] shrink-0"
+                />
                 <div>
                   <h1 className="text-xl font-bold tracking-tight text-white flex items-center gap-2">
-                    Herd the Nerds
-                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                    <span>Herd the Nerds</span>
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/40">
                       ● Live Sync
                     </span>
                   </h1>
-                  <p className="text-xs text-slate-400">Club Night Table Allocations & Matchmaking</p>
+                  <p className="text-xs text-slate-400">Club Night Table Allocations &amp; Matchmaking</p>
                 </div>
               </div>
 
               {/* Navigation Pills */}
-              <div className="flex flex-wrap items-center gap-2 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
+              <div className="flex flex-wrap items-center gap-2 bg-[#0A0E17] p-1.5 rounded-xl border border-slate-800">
                 <button
                   onClick={() => setActiveTab('tables')}
                   className={`px-4 py-2 rounded-lg text-sm font-semibold transition flex items-center gap-2 ${
-                    activeTab === 'tables' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                    activeTab === 'tables' ? 'bg-[#0B4F9F] text-white shadow-md shadow-[#0B4F9F]/30' : 'text-slate-300 hover:text-white hover:bg-[#131A29]'
                   }`}
                 >
                   <span>📅 Book a Table</span>
-                  <span className={`text-xs px-1.5 py-0.5 rounded-full ${activeTab === 'tables' ? 'bg-slate-950/20 text-slate-950 font-bold' : 'bg-slate-800 text-slate-400'}`}>
+                  <span className={`text-xs px-1.5 py-0.5 rounded-full ${activeTab === 'tables' ? 'bg-white/20 text-white font-bold' : 'bg-[#131A29] text-[#E8B931] border border-[#E8B931]/25'}`}>
                     {tablesRemaining} left
                   </span>
                 </button>
@@ -1340,11 +1707,11 @@
                 <button
                   onClick={() => setActiveTab('lfg')}
                   className={`px-4 py-2 rounded-lg text-sm font-semibold transition flex items-center gap-2 ${
-                    activeTab === 'lfg' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                    activeTab === 'lfg' ? 'bg-[#0B4F9F] text-white shadow-md shadow-[#0B4F9F]/30' : 'text-slate-300 hover:text-white hover:bg-[#131A29]'
                   }`}
                 >
                   <span>⚔️ Find a Buddy (LFG)</span>
-                  <span className={`text-xs px-1.5 py-0.5 rounded-full ${activeTab === 'lfg' ? 'bg-slate-950/20 text-slate-950 font-bold' : 'bg-slate-800 text-slate-400'}`}>
+                  <span className={`text-xs px-1.5 py-0.5 rounded-full ${activeTab === 'lfg' ? 'bg-white/20 text-white font-bold' : 'bg-[#131A29] text-slate-300 border border-slate-700'}`}>
                     {activeLfgPosts.length}
                   </span>
                 </button>
@@ -1353,7 +1720,7 @@
                   <button
                     onClick={() => setActiveTab('profile')}
                     className={`px-4 py-2 rounded-lg text-sm font-semibold transition flex items-center gap-2 ${
-                      activeTab === 'profile' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                      activeTab === 'profile' ? 'bg-[#0B4F9F] text-white shadow-md shadow-[#0B4F9F]/30' : 'text-slate-300 hover:text-white hover:bg-[#131A29]'
                     }`}
                   >
                     <span>👤 My Profile</span>
@@ -1364,7 +1731,9 @@
                   <button
                     onClick={() => setActiveTab('admin')}
                     className={`px-4 py-2 rounded-lg text-sm font-semibold transition flex items-center gap-2 ${
-                      activeTab === 'admin' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                      activeTab === 'admin'
+                        ? 'bg-[#0B4F9F] text-white shadow-md shadow-[#0B4F9F]/30 ring-1 ring-[#E8B931]/60'
+                        : 'text-[#E8B931] hover:text-white hover:bg-[#131A29]'
                     }`}
                   >
                     <span>🛡️ Committee Admin</span>
@@ -1376,23 +1745,23 @@
               {currentUser ? (
                 <button
                   onClick={() => setIsProfileModalOpen(true)}
-                  className="flex items-center gap-3 bg-slate-950 hover:bg-slate-800/80 border border-slate-800 px-3.5 py-2 rounded-xl transition text-left"
+                  className="flex items-center gap-3 bg-[#0A0E17] hover:bg-slate-900/90 border border-[#E8B931]/25 hover:border-[#E8B931]/50 px-3.5 py-2 rounded-xl transition text-left"
                 >
                   <div>
                     <div className="text-xs font-bold text-white flex items-center gap-1.5">
                       <span>👤 {currentUser.display_name}</span>
                       {currentUser.discord_handle && (
-                        <span className="text-[10px] bg-[#5865F2]/20 text-[#5865F2] border border-[#5865F2]/40 px-1.5 py-0.2 rounded">
+                        <span className="text-[10px] bg-[#5865F2]/20 text-[#8FA1FF] border border-[#5865F2]/40 px-1.5 py-0.2 rounded">
                           {currentUser.discord_handle}
                         </span>
                       )}
                       {isAdmin && (
-                        <span className="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/40 px-1.5 py-0.2 rounded font-bold">
+                        <span className="text-[10px] bg-[#E8B931]/15 text-[#E8B931] border border-[#E8B931]/50 px-1.5 py-0.2 rounded font-bold">
                           ADMIN
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] text-amber-400 font-medium">
+                    <div className="text-[11px] text-[#E8B931] font-medium">
                       🏅 {currentUser.attendance || 0} Attendances • Click for Settings
                     </div>
                   </div>
@@ -1401,13 +1770,13 @@
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => openAuthModal('login')}
-                    className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-slate-500 text-slate-100 font-bold text-xs transition"
+                    className="px-4 py-2.5 rounded-xl bg-[#0A0E17] hover:bg-slate-800 border border-slate-700 hover:border-[#E8B931]/50 text-slate-100 font-bold text-xs transition"
                   >
                     Log In
                   </button>
                   <button
                     onClick={() => openAuthModal('signup')}
-                    className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-lg shadow-amber-500/20 transition"
+                    className="px-4 py-2.5 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] text-white font-bold text-xs shadow-lg shadow-[#0B4F9F]/30 border border-[#E8B931]/30 transition"
                   >
                     New Member Sign Up
                   </button>
@@ -1446,7 +1815,7 @@
 
           {/* INCOMING CHALLENGE BANNER */}
           {myIncomingChallenges.length > 0 && (
-            <div className="bg-gradient-to-r from-amber-500/20 via-orange-500/20 to-amber-500/20 border-b border-amber-500/40 px-4 py-3">
+            <div className="bg-gradient-to-r from-[#C8191E]/25 via-[#131A29] to-[#C8191E]/25 border-b border-[#C8191E]/60 px-4 py-3">
               <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                 {myIncomingChallenges.map(chal => {
                   const challenger = getUser(chal.host_id);
@@ -1456,11 +1825,11 @@
                       <div className="flex items-center gap-3">
                         <span className="text-2xl">⚔️</span>
                         <div>
-                          <div className="text-sm font-bold text-amber-300">
+                          <div className="text-sm font-bold text-[#E8B931]">
                             Incoming Game Challenge from {challenger.display_name}!
                           </div>
                           <div className="text-xs text-slate-200">
-                            <strong>{nightObj?.label}</strong> • <strong>{chal.game_system?.name}</strong> • Table #{chal.table_number}
+                            <strong>{nightObj?.label}</strong> • <strong>{chal.game_system?.name}</strong> • <span className="text-[#E8B931] font-bold">Table #{chal.table_number}</span>
                             {chal.game_notes ? ` — "${chal.game_notes}"` : ''}
                           </div>
                         </div>
@@ -1468,13 +1837,13 @@
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           onClick={() => handleRespondToChallenge(chal.id, true)}
-                          className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow transition"
+                          className="px-3.5 py-1.5 rounded-lg bg-[#0B4F9F] hover:bg-[#1464C4] text-white font-bold text-xs shadow transition"
                         >
-                          ✅ Accept & Lock In Table
+                          ✅ Accept &amp; Lock In Table
                         </button>
                         <button
                           onClick={() => handleRespondToChallenge(chal.id, false)}
-                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 hover:text-rose-300 text-slate-300 font-semibold text-xs border border-slate-700 transition"
+                          className="px-3.5 py-1.5 rounded-lg bg-[#C8191E]/20 hover:bg-[#C8191E] text-rose-200 hover:text-white font-semibold text-xs border border-[#C8191E]/50 transition"
                         >
                           Decline
                         </button>
@@ -1563,17 +1932,80 @@
                       {selectedNight.notes} • <strong>{totalPlayersBookedTonight} attendees</strong> across {tablesBookedCount} tables.
                     </p>
                   </div>
-                  <button
-                    onClick={() => {
-                      if (!currentUser) openAuthModal('login');
-                      else setIsBookModalOpen(true);
-                    }}
-                    disabled={tablesRemaining === 0}
-                    className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition flex items-center gap-2"
-                  >
-                    <span>➕ Book a Club Table</span>
-                  </button>
+                    <button
+                      onClick={() => {
+                        if (!currentUser) openAuthModal('login');
+                        else setIsBookModalOpen(true);
+                      }}
+                      disabled={tablesRemaining === 0}
+                      className="px-5 py-2.5 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/30 border border-[#E8B931]/25 transition flex items-center gap-2"
+                    >
+                      <span>➕ Book a Club Table</span>
+                    </button>
                 </div>
+
+                {/* YOUR TABLE TONIGHT / NEXT GAME QUICK-BANNER */}
+                {myTableBannerInfo && (() => {
+                  const { booking: myBooking, night: myNight, isSelectedNight } = myTableBannerInfo;
+                  const isPendingBanner = myBooking.status === 'pending_challenge';
+                  const bannerStatusLabel = isPendingBanner ? 'Pending Challenge' : 'Confirmed';
+                  const opponentsText = formatCoPlayersList(myBooking);
+                  return (
+                    <div className="bg-gradient-to-r from-[#0B4F9F]/25 via-[#131A29] to-[#131A29] border-2 border-[#E8B931]/65 rounded-2xl p-5 shadow-lg shadow-black/30 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-lg sm:text-xl font-extrabold text-[#E8B931] tracking-tight">
+                            🎯 Your Table: Table #{myBooking.table_number}
+                          </span>
+                          <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                            isPendingBanner
+                              ? 'bg-[#C8191E]/25 text-rose-200 border-[#C8191E]/60'
+                              : 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+                          }`}>
+                            {isPendingBanner ? '⏳ Pending Challenge' : '✅ Confirmed'}
+                          </span>
+                          {!isSelectedNight && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#0B4F9F]/30 text-sky-200 border border-[#0B4F9F]/60">
+                              Next Upcoming Game
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm text-slate-200">
+                          <span className="font-bold text-white">📅 {myNight.label}</span>
+                          <span className="text-slate-500 hidden sm:inline">•</span>
+                          <span className="font-bold text-[#E8B931]">🎲 {myBooking.game_system?.name || 'Tabletop Game'}</span>
+                          <span className="text-slate-500 hidden sm:inline">•</span>
+                          <span className="text-slate-200">
+                            <span className="text-slate-400">Opponent / Co-Players: </span>
+                            <strong className="text-white">{opponentsText}</strong>
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          Status: <span className="font-semibold text-slate-200">{bannerStatusLabel}</span> • 7:00 PM – 10:30 PM
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {!isSelectedNight && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedNightId(myNight.id)}
+                            className="px-3.5 py-2 rounded-xl bg-[#0A0E17] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-bold transition"
+                          >
+                            View {myNight.label} →
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleAddBookingToCalendar(myBooking, myNight)}
+                          className="px-4 py-2.5 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] text-white font-bold text-xs shadow-lg shadow-[#0B4F9F]/30 border border-[#E8B931]/30 transition flex items-center gap-1.5"
+                        >
+                          <span>📅 Add to Calendar</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Table Cards Grid */}
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1590,16 +2022,16 @@
                         key={booking.id}
                         className={`rounded-2xl border p-5 flex flex-col justify-between transition ${
                           isPending
-                            ? 'bg-amber-950/15 border-amber-500/40'
+                            ? 'bg-[#C8191E]/10 border-[#C8191E]/50'
                             : seatsLeft > 0
-                            ? 'bg-slate-900 border-slate-800 hover:border-slate-700'
-                            : 'bg-slate-900/70 border-slate-800/80'
+                            ? 'bg-[#131A29] border-slate-800 hover:border-[#E8B931]/40'
+                            : 'bg-[#131A29]/80 border-slate-800/80'
                         }`}
                       >
                         <div>
                           <div className="flex items-center justify-between gap-2 mb-3">
                             <div className="flex items-center gap-2">
-                              <span className="px-2.5 py-1 rounded-lg bg-slate-950 text-amber-400 font-mono text-xs font-bold border border-slate-800">
+                              <span className="px-2.5 py-1 rounded-lg bg-[#0A0E17] text-[#E8B931] font-mono text-xs font-bold border border-[#E8B931]/40">
                                 Table #{booking.table_number}
                               </span>
                               <span className="text-[11px] text-indigo-400 font-mono">
@@ -1607,12 +2039,12 @@
                               </span>
                             </div>
                             {isPending ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#C8191E]/25 text-rose-200 border border-[#C8191E]/55">
                                 ⏳ Challenge Pending
                               </span>
                             ) : seatsLeft > 0 ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                                🟢 {seatsLeft} {seatsLeft === 1 ? 'seat' : 'seats'} open
+                              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#C8191E]/20 text-rose-200 border border-[#C8191E]/50">
+                                🔥 {seatsLeft} {seatsLeft === 1 ? 'seat' : 'seats'} open
                               </span>
                             ) : (
                               <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-800 text-slate-300 border border-slate-700">
@@ -1689,6 +2121,16 @@
 
                         {/* Actions */}
                         <div className="pt-3 border-t border-slate-800/80 flex flex-col gap-2">
+                          {isUserInBooking && (
+                            <button
+                              type="button"
+                              onClick={() => handleAddBookingToCalendar(booking, selectedNight)}
+                              className="w-full py-1.5 px-3 rounded-xl bg-sky-950/60 hover:bg-sky-900/70 text-sky-300 border border-sky-700/60 font-semibold text-xs transition"
+                            >
+                              📅 Add to Calendar (.ics)
+                            </button>
+                          )}
+
                           {isUserInBooking && seatsLeft > 0 && !isPending && (
                             <button
                               onClick={() => {
@@ -1713,7 +2155,7 @@
                           ) : seatsLeft > 0 && !isPending ? (
                             <button
                               onClick={() => handleJoinTable(booking.id)}
-                              className="w-full py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs shadow transition"
+                              className="w-full py-2 px-3 rounded-xl bg-[#C8191E] hover:bg-[#E0242A] text-white font-bold text-xs shadow transition"
                             >
                               ➕ Join Table
                             </button>
@@ -1784,9 +2226,12 @@
                     <button
                       onClick={() => {
                         if (!currentUser) openAuthModal('login');
-                        else setIsLfgModalOpen(true);
+                        else {
+                          setEditingLfgPost(null);
+                          setIsLfgModalOpen(true);
+                        }
                       }}
-                      className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 shrink-0 transition"
+                      className="px-5 py-2.5 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/30 border border-[#E8B931]/25 shrink-0 transition"
                     >
                       📌 Post My Availability
                     </button>
@@ -1887,9 +2332,16 @@
                                         {author.discord_handle ? `Discord: ${author.discord_handle}` : '📧 Email Member'}
                                       </div>
                                     </div>
-                                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-full border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
-                                      {post.vibe}
-                                    </span>
+                                    <div className="flex flex-col items-end gap-1 shrink-0">
+                                      <span className="text-[11px] font-bold px-2.5 py-1 rounded-full border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
+                                        {post.vibe}
+                                      </span>
+                                      {formatRelativePostedTime(post.created_at) && (
+                                        <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-950 border border-slate-800 text-slate-400">
+                                          🕒 {formatRelativePostedTime(post.created_at)}
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
 
                                   {/* Dates */}
@@ -1939,21 +2391,34 @@
 
                             <div className="pt-3 border-t border-slate-800">
                               {isMe ? (
-                                <button
-                                  onClick={() => handleDeleteLfgPost(post.id)}
-                                  className="w-full py-2 rounded-xl bg-slate-800 hover:bg-rose-950 hover:text-rose-300 text-slate-300 text-xs font-semibold transition"
-                                >
-                                  🗑️ Remove My Post
-                                </button>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingLfgPost(post);
+                                      setIsLfgModalOpen(true);
+                                    }}
+                                    className="py-2 rounded-xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-amber-300 border border-slate-700 hover:border-amber-400 text-xs font-bold transition"
+                                  >
+                                    ✏️ Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteLfgPost(post.id)}
+                                    className="py-2 rounded-xl bg-slate-800 hover:bg-rose-950 hover:text-rose-300 text-slate-300 text-xs font-semibold transition"
+                                  >
+                                    🗑️ Remove
+                                  </button>
+                                </div>
                               ) : (
                                 <button
                                   onClick={() => {
                                     if (!currentUser) openAuthModal('login');
                                     else setChallengeTargetPost(post);
                                   }}
-                                  className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-bold text-xs shadow transition flex items-center justify-center gap-2"
+                                  className="w-full py-2.5 px-4 rounded-xl bg-[#C8191E] hover:bg-[#E0242A] text-white font-bold text-xs shadow-lg shadow-[#C8191E]/25 transition flex items-center justify-center gap-2"
                                 >
-                                  <span>⚔️ Challenge {author.display_name.split(' ')[0]} & Book Table</span>
+                                  <span>⚔️ Challenge {author.display_name.split(' ')[0]} &amp; Book Table</span>
                                 </button>
                               )}
                             </div>
@@ -1982,9 +2447,11 @@
                 onSignOut={() => supabase.auth.signOut()}
                 onDeleteSelf={requestDeleteOwnProfile}
                 onGoToLfg={() => {
+                  setEditingLfgPost(null);
                   setActiveTab('lfg');
                   setIsLfgModalOpen(true);
                 }}
+                onAddToCalendar={(booking, nightObj) => handleAddBookingToCalendar(booking, nightObj)}
               />
             )}
 
@@ -2059,35 +2526,54 @@
           </main>
 
           {/* SLIM GLOBAL FOOTER BAR (VISIBLE ON ALL TABS & WHEN LOGGED OUT) */}
-          <footer className="border-t border-slate-800/90 bg-slate-950/90 mt-10">
-            <div className="max-w-7xl mx-auto px-4 py-3.5 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
-              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
-                <span className="font-bold text-slate-300">🛡️ Herd the Nerds</span>
+          <footer className="border-t border-[#E8B931]/20 bg-[#131A29]/95 mt-10">
+            <div className="max-w-7xl mx-auto px-4 py-3.5 flex flex-col md:flex-row items-center justify-between gap-3 text-xs text-slate-400">
+              <div className="flex flex-wrap items-center justify-center md:justify-start gap-2">
+                <img
+                  src="/logo.png"
+                  alt="Herd the Nerds"
+                  className="h-6 w-auto object-contain drop-shadow-[0_1px_4px_rgba(232,185,49,0.25)]"
+                />
+                <span className="font-bold text-slate-200">Herd the Nerds</span>
                 <span className="text-slate-600">•</span>
-                <span>Club Night Table Allocations &amp; Notice Board</span>
+                <button
+                  type="button"
+                  onClick={() => setIsMembersDirectoryOpen(true)}
+                  className="hover:text-[#E8B931] underline decoration-slate-700 hover:decoration-[#E8B931] transition"
+                >
+                  👥 Club Members ({users.length})
+                </button>
                 <span className="text-slate-600">•</span>
                 <button
                   type="button"
                   onClick={() => setTermsPreviewOpen(true)}
-                  className="hover:text-amber-300 underline decoration-slate-700 hover:decoration-amber-400 transition"
+                  className="hover:text-[#E8B931] underline decoration-slate-700 hover:decoration-[#E8B931] transition"
                 >
                   UK GDPR &amp; Terms
                 </button>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2">
+                <a
+                  href="/code-of-conduct.pdf"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3.5 py-1.5 rounded-lg bg-[#0A0E17] hover:bg-[#0B4F9F]/25 border border-slate-700 hover:border-[#E8B931]/50 text-[#E8B931] font-bold transition"
+                >
+                  📜 Code of Conduct
+                </a>
                 <button
                   type="button"
-                  onClick={() => setIsMembersDirectoryOpen(true)}
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white font-semibold transition"
+                  onClick={() => setIsContactModalOpen(true)}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#0B4F9F] hover:bg-[#1464C4] text-white font-bold shadow transition"
                 >
-                  👥 Club Members ({users.length})
+                  ✉️ Contact Us
                 </button>
                 <button
                   type="button"
                   onClick={() => setIsBugReportModalOpen(true)}
-                  className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-amber-500/15 border border-slate-700 hover:border-amber-500/50 text-amber-300 font-bold transition"
+                  className="px-3.5 py-1.5 rounded-lg bg-[#0A0E17] hover:bg-[#C8191E]/20 border border-slate-700 hover:border-[#C8191E]/60 text-slate-200 hover:text-white font-bold transition"
                 >
-                  🐞 Report a Bug / Feedback
+                  🐞 Report a Bug
                 </button>
               </div>
             </div>
@@ -2134,14 +2620,23 @@
             />
           )}
 
-          {/* 4. POST LFG MODAL */}
+          {/* 4. POST / EDIT LFG MODAL */}
           {isLfgModalOpen && (
             <CreateLfgPostModal
+              key={editingLfgPost?.id || 'new-lfg-post'}
               clubNights={upcomingClubNights}
               systems={systems}
               savedArmies={Array.isArray(currentUser?.saved_armies) ? currentUser.saved_armies : []}
-              onClose={() => setIsLfgModalOpen(false)}
-              onSubmit={handleCreateLfgPost}
+              initialPost={editingLfgPost}
+              onClose={() => {
+                setIsLfgModalOpen(false);
+                setEditingLfgPost(null);
+              }}
+              onSubmit={(postData) => (
+                editingLfgPost?.id
+                  ? handleUpdateLfgPost(editingLfgPost.id, postData)
+                  : handleCreateLfgPost(postData)
+              )}
             />
           )}
 
@@ -2254,6 +2749,16 @@
               selectedNightLabel={selectedNight?.label || 'None'}
               onClose={() => setIsBugReportModalOpen(false)}
               onSubmit={handleSubmitBugReport}
+            />
+          )}
+
+          {/* 9B. CONTACT US COMMITTEE MODAL */}
+          {isContactModalOpen && (
+            <ContactUsModal
+              currentUser={currentUser}
+              onNotify={showStatusNotice}
+              onClose={() => setIsContactModalOpen(false)}
+              onSubmit={handleSubmitContactMessage}
             />
           )}
 
@@ -2530,8 +3035,9 @@
       );
     }
 
-    // --- COMPONENT: CREATE LFG MODAL ---
-    function CreateLfgPostModal({ clubNights, systems, savedArmies = [], onClose, onSubmit }) {
+    // --- COMPONENT: CREATE / EDIT LFG MODAL ---
+    function CreateLfgPostModal({ clubNights, systems, savedArmies = [], initialPost = null, onClose, onSubmit }) {
+      const isEditMode = Boolean(initialPost?.id);
       const normalizedSavedArmies = useMemo(() => (
         Array.isArray(savedArmies)
           ? savedArmies
@@ -2543,18 +3049,31 @@
           : []
       ), [savedArmies]);
 
-      const [selectedNightIds, setSelectedNightIds] = useState([clubNights[0]?.id].filter(Boolean));
-      const [games, setGames] = useState(() => (
-        normalizedSavedArmies.length > 0
+      const [selectedNightIds, setSelectedNightIds] = useState(() => {
+        if (isEditMode && Array.isArray(initialPost.available_night_ids)) {
+          const postIdStrs = new Set(initialPost.available_night_ids.map(String));
+          const matchedUpcoming = clubNights.filter(n => postIdStrs.has(String(n.id))).map(n => n.id);
+          return matchedUpcoming.length > 0 ? matchedUpcoming : [clubNights[0]?.id].filter(Boolean);
+        }
+        return [clubNights[0]?.id].filter(Boolean);
+      });
+      const [games, setGames] = useState(() => {
+        if (isEditMode && Array.isArray(initialPost.games) && initialPost.games.length > 0) {
+          return initialPost.games.map(g => ({
+            systemName: String(g?.systemName || '').trim(),
+            factions: String(g?.factions || '').trim()
+          }));
+        }
+        return normalizedSavedArmies.length > 0
           ? normalizedSavedArmies.map(a => ({ ...a }))
-          : [{ systemName: systems[0]?.name || '', factions: '' }]
-      ));
-      const [vibe, setVibe] = useState('Friendly / Casual');
-      const [notes, setNotes] = useState('');
+          : [{ systemName: systems[0]?.name || '', factions: '' }];
+      });
+      const [vibe, setVibe] = useState(isEditMode ? (initialPost.vibe || 'Friendly / Casual') : 'Friendly / Casual');
+      const [notes, setNotes] = useState(isEditMode ? (initialPost.notes || '') : '');
       const [submitting, setSubmitting] = useState(false);
       const [formError, setFormError] = useState('');
       const [profileNotice, setProfileNotice] = useState(
-        normalizedSavedArmies.length > 0
+        !isEditMode && normalizedSavedArmies.length > 0
           ? `Pre-filled ${normalizedSavedArmies.length} ${normalizedSavedArmies.length === 1 ? 'system' : 'systems'} from your saved profile roster. Feel free to tweak for this post.`
           : ''
       );
@@ -2630,7 +3149,9 @@
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-lg font-bold text-white">📌 Post Availability to "Find a Buddy"</h3>
+              <h3 className="text-lg font-bold text-white">
+                {isEditMode ? '✏️ Edit Availability Notice' : '📌 Post Availability to "Find a Buddy"'}
+              </h3>
               <button onClick={onClose} className="text-slate-400 hover:text-white text-sm">✕</button>
             </div>
 
@@ -2739,7 +3260,9 @@
                 onClick={handlePostSubmit}
                 className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg transition"
               >
-                {submitting ? 'Posting Notice...' : 'Post to Notice Board'}
+                {submitting
+                  ? (isEditMode ? 'Updating Notice...' : 'Posting Notice...')
+                  : (isEditMode ? '💾 Update Notice' : 'Post to Notice Board')}
               </button>
             </div>
           </div>
@@ -2863,7 +3386,8 @@
       onOpenTerms,
       onSignOut,
       onDeleteSelf,
-      onGoToLfg
+      onGoToLfg,
+      onAddToCalendar
     }) {
       const normalizeArmies = (list) => (
         Array.isArray(list)
@@ -3089,14 +3613,27 @@
                     Played / Unmarked
                   </span>
                 )
-              ) : isPendingChallenge ? (
-                <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                  ⏳ Challenge Pending
-                </span>
               ) : (
-                <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40">
-                  📅 Scheduled
-                </span>
+                <React.Fragment>
+                  {isPendingChallenge ? (
+                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                      ⏳ Challenge Pending
+                    </span>
+                  ) : (
+                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40">
+                      📅 Scheduled
+                    </span>
+                  )}
+                  {booking?.club_night?.event_date && onAddToCalendar && (
+                    <button
+                      type="button"
+                      onClick={() => onAddToCalendar(booking, booking.club_night)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-sky-500/20 border border-slate-700 hover:border-sky-500/50 text-sky-300 text-[11px] font-bold transition"
+                    >
+                      📅 Add to Calendar
+                    </button>
+                  )}
+                </React.Fragment>
               )}
             </div>
           </div>
@@ -3518,13 +4055,21 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl relative">
+        <div className="fixed inset-0 z-50 bg-[#0A0E17]/85 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-[#131A29] border border-[#E8B931]/25 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl relative">
             <button onClick={onClose} aria-label="Close" className="absolute top-5 right-5 text-slate-400 hover:text-white text-sm">✕</button>
+
+            <div className="flex justify-center pt-1">
+              <img
+                src="/logo.png"
+                alt="Herd the Nerds Crest"
+                className="h-20 w-auto mx-auto object-contain drop-shadow-[0_2px_8px_rgba(232,185,49,0.25)]"
+              />
+            </div>
 
             {isResetView ? (
               <div className="space-y-4">
-                <div className="border-b border-slate-800 pb-3">
+                <div className="border-b border-slate-800 pb-3 text-center">
                   <h3 className="text-xl font-bold text-white">Reset Your Password</h3>
                   <p className="text-xs text-slate-400 mt-1">
                     Enter the email address for your account and we&apos;ll send you a password reset link.
@@ -3553,7 +4098,7 @@
                       <button
                         type="button"
                         onClick={onClose}
-                        className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition"
+                        className="px-4 py-2 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] text-white font-bold text-xs transition"
                       >
                         Done
                       </button>
@@ -3570,14 +4115,14 @@
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
                         placeholder="you@example.com"
-                        className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
+                        className="w-full bg-[#0A0E17] border border-slate-700 focus:border-[#0B4F9F] outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
                       />
                     </div>
 
                     <button
                       type="submit"
                       disabled={submitting}
-                      className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition"
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-60 text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/25 transition"
                     >
                       {submitting ? 'Sending Reset Link...' : 'Send Reset Link'}
                     </button>
@@ -3586,7 +4131,7 @@
                       <button
                         type="button"
                         onClick={handleBackToLogin}
-                        className="text-xs text-slate-400 hover:text-amber-400 font-semibold transition"
+                        className="text-xs text-slate-400 hover:text-[#E8B931] font-semibold transition"
                       >
                         ← Back to Log In
                       </button>
@@ -3595,8 +4140,8 @@
                 )}
               </div>
             ) : (
-              <>
-                <div className="border-b border-slate-800 pb-3">
+              <React.Fragment>
+                <div className="border-b border-slate-800 pb-3 text-center">
                   <h3 className="text-xl font-bold text-white">Member Log In</h3>
                   <p className="text-xs text-slate-400 mt-1">Welcome back to Herd the Nerds. Sign in to manage tables and challenges.</p>
                 </div>
@@ -3635,7 +4180,7 @@
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder="you@example.com"
-                      className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
+                      className="w-full bg-[#0A0E17] border border-slate-700 focus:border-[#0B4F9F] outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
                     />
                   </div>
 
@@ -3645,7 +4190,7 @@
                       <button
                         type="button"
                         onClick={handleOpenResetView}
-                        className="text-[11px] text-amber-400 hover:text-amber-300 font-semibold hover:underline transition"
+                        className="text-[11px] text-[#E8B931] hover:text-amber-200 font-semibold hover:underline transition"
                       >
                         Forgotten password?
                       </button>
@@ -3657,14 +4202,14 @@
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Enter your password"
-                      className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
+                      className="w-full bg-[#0A0E17] border border-slate-700 focus:border-[#0B4F9F] outline-none rounded-xl px-3.5 py-2.5 text-sm text-white"
                     />
                   </div>
 
                   <button
                     type="submit"
                     disabled={submitting || discordLoading}
-                    className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition"
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-60 text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/25 transition"
                   >
                     {submitting ? 'Logging in...' : 'Log In'}
                   </button>
@@ -3674,12 +4219,12 @@
                   <button
                     type="button"
                     onClick={onSwitchToSignUp}
-                    className="text-xs text-slate-400 hover:text-amber-400 transition"
+                    className="text-xs text-slate-400 hover:text-[#E8B931] transition"
                   >
-                    New to the club? <span className="text-amber-400 font-bold underline">Sign up here</span>
+                    New to the club? <span className="text-[#E8B931] font-bold underline">Sign up here</span>
                   </button>
                 </div>
-              </>
+              </React.Fragment>
             )}
           </div>
         </div>
@@ -3795,16 +4340,22 @@
       const [email, setEmail] = useState('');
       const [password, setPassword] = useState('');
       const [termsAccepted, setTermsAccepted] = useState(false);
+      const [codeOfConductAccepted, setCodeOfConductAccepted] = useState(false);
       const [emailAlerts, setEmailAlerts] = useState(false);
       const [submitting, setSubmitting] = useState(false);
       const [discordLoading, setDiscordLoading] = useState(false);
       const [errorMsg, setErrorMsg] = useState('');
       const [confirmationMessage, setConfirmationMessage] = useState('');
+      const allRequiredConsentsTicked = termsAccepted && codeOfConductAccepted;
 
       const handleDiscordSignUp = async () => {
         setErrorMsg('');
         if (!termsAccepted) {
           setErrorMsg('Please tick the required Terms & Conditions and UK GDPR Data Protection checkbox before signing up with Discord.');
+          return;
+        }
+        if (!codeOfConductAccepted) {
+          setErrorMsg('Please tick the required Herd the Nerds Code of Conduct checkbox before signing up with Discord.');
           return;
         }
         setDiscordLoading(true);
@@ -3829,6 +4380,10 @@
 
         if (!termsAccepted) {
           setErrorMsg('You must agree to the Herd the Nerds Terms & Conditions and UK GDPR Data Protection Policy to create an account.');
+          return;
+        }
+        if (!codeOfConductAccepted) {
+          setErrorMsg('You must agree to abide by the Herd the Nerds Code of Conduct to create an account.');
           return;
         }
 
@@ -3912,13 +4467,21 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl relative max-h-[92vh] overflow-y-auto custom-scrollbar">
+        <div className="fixed inset-0 z-50 bg-[#0A0E17]/85 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-[#131A29] border border-[#E8B931]/25 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl relative max-h-[92vh] overflow-y-auto custom-scrollbar">
             <button onClick={onClose} aria-label="Close" className="absolute top-5 right-5 text-slate-400 hover:text-white text-sm">✕</button>
 
-            <div className="border-b border-slate-800 pb-3">
+            <div className="flex justify-center pt-1">
+              <img
+                src="/logo.png"
+                alt="Herd the Nerds Crest"
+                className="h-20 w-auto mx-auto object-contain drop-shadow-[0_2px_8px_rgba(232,185,49,0.25)]"
+              />
+            </div>
+
+            <div className="border-b border-slate-800 pb-3 text-center">
               <h3 className="text-xl font-bold text-white">New Member Sign Up</h3>
-              <p className="text-xs text-slate-400 mt-1">First-Time Member Registration & UK GDPR Data Protection Gate</p>
+              <p className="text-xs text-slate-400 mt-1">First-Time Member Registration &amp; Club Rules Gate</p>
             </div>
 
             {confirmationMessage ? (
@@ -3938,7 +4501,7 @@
                   <button
                     type="button"
                     onClick={onSwitchToLogin}
-                    className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
+                    className="px-5 py-2 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] text-white text-xs font-bold"
                   >
                     Go to Log In
                   </button>
@@ -3954,13 +4517,13 @@
 
                 {/* STEP 1: MANDATORY UK GDPR & CLUB RULES GATE */}
                 <div className="space-y-2.5">
-                  <div className="text-xs font-bold uppercase tracking-wide text-amber-400">
-                    1. UK GDPR Data Protection & Club Rules
+                  <div className="text-xs font-bold uppercase tracking-wide text-[#E8B931]">
+                    1. UK GDPR Data Protection &amp; Club Code of Conduct
                   </div>
 
                   <GdprNoticeBox />
 
-                  <label className="flex items-start gap-2.5 cursor-pointer bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                  <label className="flex items-start gap-2.5 cursor-pointer bg-[#0A0E17]/75 border border-slate-800 rounded-xl p-3">
                     <input
                       type="checkbox"
                       checked={termsAccepted}
@@ -3968,19 +4531,43 @@
                         setTermsAccepted(e.target.checked);
                         if (e.target.checked && errorMsg) setErrorMsg('');
                       }}
-                      className="mt-0.5 accent-amber-500 shrink-0"
+                      className="mt-0.5 accent-[#E8B931] shrink-0"
                     />
                     <span className="text-slate-200 text-xs leading-snug">
-                      I agree to the Herd the Nerds Terms &amp; Conditions and UK GDPR Data Protection Policy <strong className="text-amber-400">(Required)</strong>
+                      I agree to the Herd the Nerds Terms &amp; Conditions and UK GDPR Data Protection Policy <strong className="text-[#E8B931]">(Required)</strong>
                     </span>
                   </label>
 
-                  <label className="flex items-start gap-2.5 cursor-pointer bg-slate-950/40 border border-slate-800/70 rounded-xl p-3">
+                  <label className="flex items-start gap-2.5 cursor-pointer bg-[#0A0E17]/75 border border-[#E8B931]/30 rounded-xl p-3">
+                    <input
+                      type="checkbox"
+                      checked={codeOfConductAccepted}
+                      onChange={(e) => {
+                        setCodeOfConductAccepted(e.target.checked);
+                        if (e.target.checked && errorMsg) setErrorMsg('');
+                      }}
+                      className="mt-0.5 accent-[#E8B931] shrink-0"
+                    />
+                    <span className="text-slate-200 text-xs leading-snug">
+                      I agree to abide by the Herd the Nerds{' '}
+                      <a
+                        href="/code-of-conduct.pdf"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="text-[#E8B931] hover:text-amber-200 underline font-bold"
+                      >
+                        Code of Conduct
+                      </a>. <strong className="text-[#E8B931]">(Required)</strong>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 cursor-pointer bg-[#0A0E17]/40 border border-slate-800/70 rounded-xl p-3">
                     <input
                       type="checkbox"
                       checked={emailAlerts}
                       onChange={(e) => setEmailAlerts(e.target.checked)}
-                      className="mt-0.5 accent-amber-500 shrink-0"
+                      className="mt-0.5 accent-[#0B4F9F] shrink-0"
                     />
                     <span className="text-slate-300 text-xs leading-snug">
                       Send me direct email alerts when I am challenged, an opponent drops out, or a booked date changes. <span className="text-slate-500">(Optional)</span>
@@ -3998,15 +4585,15 @@
                     disabled={discordLoading || submitting}
                     onClick={handleDiscordSignUp}
                     className={`w-full py-3 px-4 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white font-bold text-sm shadow-lg shadow-[#5865F2]/25 transition flex items-center justify-center gap-2.5 ${
-                      !termsAccepted ? 'opacity-60' : ''
+                      !allRequiredConsentsTicked ? 'opacity-60' : ''
                     }`}
                   >
                     <DiscordIcon className="w-5 h-5" />
                     <span>{discordLoading ? 'Redirecting to Discord...' : 'Sign Up with Discord'}</span>
                   </button>
-                  {!termsAccepted && (
-                    <p className="text-[11px] text-amber-400/90 text-center">
-                      Tick the required UK GDPR &amp; Terms checkbox above to continue with Discord or Email.
+                  {!allRequiredConsentsTicked && (
+                    <p className="text-[11px] text-[#E8B931]/90 text-center">
+                      Tick both required checkboxes (UK GDPR &amp; Code of Conduct) above to continue with Discord or Email.
                     </p>
                   )}
                 </div>
@@ -4089,8 +4676,8 @@
                     </button>
                     <button
                       type="submit"
-                      disabled={submitting || discordLoading || !termsAccepted}
-                      className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold shadow-lg shadow-amber-500/20 transition"
+                      disabled={submitting || discordLoading || !allRequiredConsentsTicked}
+                      className="px-5 py-2.5 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-50 text-white font-bold shadow-lg shadow-[#0B4F9F]/25 transition"
                     >
                       {submitting ? 'Creating Account...' : 'Create Member Account'}
                     </button>
@@ -4101,9 +4688,9 @@
                   <button
                     type="button"
                     onClick={onSwitchToLogin}
-                    className="text-xs text-slate-400 hover:text-amber-400 transition"
+                    className="text-xs text-slate-400 hover:text-[#E8B931] transition"
                   >
-                    Already a club member? <span className="text-amber-400 font-bold underline">Log in here</span>
+                    Already a club member? <span className="text-[#E8B931] font-bold underline">Log in here</span>
                   </button>
                 </div>
               </div>
@@ -4135,6 +4722,7 @@
       const [displayName, setDisplayName] = useState(prefilledName);
       const [discordHandle, setDiscordHandle] = useState(prefilledDiscord);
       const [termsAccepted, setTermsAccepted] = useState(false);
+      const [codeOfConductAccepted, setCodeOfConductAccepted] = useState(false);
       const [emailAlerts, setEmailAlerts] = useState(() => {
         try {
           return sessionStorage.getItem('htn_pending_email_alerts') === 'true';
@@ -4159,6 +4747,10 @@
 
         if (!termsAccepted) {
           setErrorMsg('You must tick the Terms & Conditions and UK GDPR Data Protection checkbox to complete your profile.');
+          return;
+        }
+        if (!codeOfConductAccepted) {
+          setErrorMsg('You must agree to abide by the Herd the Nerds Code of Conduct to complete your profile.');
           return;
         }
 
@@ -4199,12 +4791,20 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl max-h-[92vh] overflow-y-auto custom-scrollbar">
-            <div className="border-b border-slate-800 pb-3">
+        <div className="fixed inset-0 z-50 bg-[#0A0E17]/85 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-[#131A29] border border-[#E8B931]/25 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl max-h-[92vh] overflow-y-auto custom-scrollbar">
+            <div className="flex justify-center pt-1">
+              <img
+                src="/logo.png"
+                alt="Herd the Nerds Crest"
+                className="h-20 w-auto mx-auto object-contain drop-shadow-[0_2px_8px_rgba(232,185,49,0.25)]"
+              />
+            </div>
+
+            <div className="border-b border-slate-800 pb-3 text-center">
               <h3 className="text-xl font-bold text-white">Complete Your Member Profile</h3>
               <p className="text-xs text-slate-400 mt-1">
-                Confirm your club Display Name and UK GDPR consent to finish onboarding.
+                Confirm your club Display Name, UK GDPR consent, and Code of Conduct agreement to finish onboarding.
               </p>
             </div>
 
@@ -4218,7 +4818,7 @@
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-bold uppercase text-slate-400 mb-1">
-                    Display Name <span className="text-amber-400">*</span>
+                    Display Name <span className="text-[#E8B931]">*</span>
                   </label>
                   <input
                     required
@@ -4226,7 +4826,7 @@
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
                     placeholder="e.g. Roboute Guilliman"
-                    className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2.5 text-white"
+                    className="w-full bg-[#0A0E17] border border-slate-700 focus:border-[#0B4F9F] outline-none rounded-xl px-3 py-2.5 text-white"
                   />
                 </div>
                 <div>
@@ -4238,31 +4838,52 @@
                     value={discordHandle}
                     onChange={(e) => setDiscordHandle(e.target.value)}
                     placeholder="@username"
-                    className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 outline-none rounded-xl px-3 py-2.5 text-white"
+                    className="w-full bg-[#0A0E17] border border-slate-700 focus:border-[#0B4F9F] outline-none rounded-xl px-3 py-2.5 text-white"
                   />
                 </div>
               </div>
 
               <GdprNoticeBox />
 
-              <label className="flex items-start gap-2.5 cursor-pointer bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+              <label className="flex items-start gap-2.5 cursor-pointer bg-[#0A0E17]/75 border border-slate-800 rounded-xl p-3">
                 <input
                   type="checkbox"
                   checked={termsAccepted}
                   onChange={(e) => setTermsAccepted(e.target.checked)}
-                  className="mt-0.5 accent-amber-500 shrink-0"
+                  className="mt-0.5 accent-[#E8B931] shrink-0"
                 />
                 <span className="text-slate-200 text-xs leading-snug">
-                  I agree to the Herd the Nerds Terms &amp; Conditions and UK GDPR Data Protection Policy <strong className="text-amber-400">(Required)</strong>
+                  I agree to the Herd the Nerds Terms &amp; Conditions and UK GDPR Data Protection Policy <strong className="text-[#E8B931]">(Required)</strong>
                 </span>
               </label>
 
-              <label className="flex items-start gap-2.5 cursor-pointer bg-slate-950/40 border border-slate-800/70 rounded-xl p-3">
+              <label className="flex items-start gap-2.5 cursor-pointer bg-[#0A0E17]/75 border border-[#E8B931]/30 rounded-xl p-3">
+                <input
+                  type="checkbox"
+                  checked={codeOfConductAccepted}
+                  onChange={(e) => setCodeOfConductAccepted(e.target.checked)}
+                  className="mt-0.5 accent-[#E8B931] shrink-0"
+                />
+                <span className="text-slate-200 text-xs leading-snug">
+                  I agree to abide by the Herd the Nerds{' '}
+                  <a
+                    href="/code-of-conduct.pdf"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="text-[#E8B931] hover:text-amber-200 underline font-bold"
+                  >
+                    Code of Conduct
+                  </a>. <strong className="text-[#E8B931]">(Required)</strong>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 cursor-pointer bg-[#0A0E17]/40 border border-slate-800/70 rounded-xl p-3">
                 <input
                   type="checkbox"
                   checked={emailAlerts}
                   onChange={(e) => setEmailAlerts(e.target.checked)}
-                  className="mt-0.5 accent-amber-500 shrink-0"
+                  className="mt-0.5 accent-[#0B4F9F] shrink-0"
                 />
                 <span className="text-slate-300 text-xs leading-snug">
                   Send me direct email alerts when I am challenged, an opponent drops out, or a booked date changes. <span className="text-slate-500">(Optional)</span>
@@ -4279,8 +4900,8 @@
                 </button>
                 <button
                   type="submit"
-                  disabled={submitting || !termsAccepted}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold shadow-lg transition"
+                  disabled={submitting || !termsAccepted || !codeOfConductAccepted}
+                  className="px-5 py-2.5 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-50 text-white font-bold shadow-lg shadow-[#0B4F9F]/25 transition"
                 >
                   {submitting ? 'Saving Profile...' : '✓ Agree & Save Profile'}
                 </button>
@@ -4676,27 +5297,27 @@
       return (
         <div className="space-y-6">
           {/* Top Admin Header & Sub-Tabs */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+          <div className="bg-[#131A29] border border-[#E8B931]/25 rounded-2xl p-5 space-y-4">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-bold">
+                  <span className="px-2.5 py-0.5 rounded bg-[#E8B931]/15 text-[#E8B931] border border-[#E8B931]/40 text-xs font-bold">
                     Committee Admin Portal
                   </span>
                   <h2 className="text-xl font-bold text-white">Club Operations &amp; Moderation</h2>
                 </div>
                 <p className="text-xs text-slate-400 mt-1">
-                  Manage tables, attendance records, member roles, GDPR-safe contacts, and fortnightly schedules.
+                  Manage tables, attendance records, member roles, GDPR-safe contacts, committee enquiries, and fortnightly schedules.
                 </p>
               </div>
 
               {/* 4 Clean Admin Sub-Tabs */}
-              <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
+              <div className="flex flex-wrap items-center gap-1.5 bg-[#0A0E17] p-1.5 rounded-xl border border-slate-800">
                 <button
                   type="button"
                   onClick={() => setAdminSubTab('venue')}
                   className={`px-3.5 py-2 rounded-lg text-xs font-bold transition ${
-                    adminSubTab === 'venue' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                    adminSubTab === 'venue' ? 'bg-[#0B4F9F] text-white shadow' : 'text-slate-300 hover:text-white'
                   }`}
                 >
                   📅 Venue &amp; Tables
@@ -4705,12 +5326,12 @@
                   type="button"
                   onClick={() => setAdminSubTab('members')}
                   className={`px-3.5 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                    adminSubTab === 'members' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                    adminSubTab === 'members' ? 'bg-[#0B4F9F] text-white shadow' : 'text-slate-300 hover:text-white'
                   }`}
                 >
                   <span>👥 Members &amp; Roles</span>
                   <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${
-                    adminSubTab === 'members' ? 'bg-slate-950/20 text-slate-950' : 'bg-slate-800 text-slate-400'
+                    adminSubTab === 'members' ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-400'
                   }`}>
                     {users.length}
                   </span>
@@ -4719,7 +5340,7 @@
                   type="button"
                   onClick={() => setAdminSubTab('systems')}
                   className={`px-3.5 py-2 rounded-lg text-xs font-bold transition ${
-                    adminSubTab === 'systems' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                    adminSubTab === 'systems' ? 'bg-[#0B4F9F] text-white shadow' : 'text-slate-300 hover:text-white'
                   }`}
                 >
                   ⚙️ Game Systems
@@ -4731,15 +5352,15 @@
                       type="button"
                       onClick={() => setAdminSubTab('bugs')}
                       className={`px-3.5 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                        adminSubTab === 'bugs' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                        adminSubTab === 'bugs' ? 'bg-[#0B4F9F] text-white shadow' : 'text-slate-300 hover:text-white'
                       }`}
                     >
-                      <span>🐞 Bug Reports</span>
+                      <span>🐞 Bug Reports &amp; Inbox</span>
                       <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-extrabold ${
                         adminSubTab === 'bugs'
-                          ? 'bg-slate-950/20 text-slate-950'
+                          ? 'bg-white/20 text-white'
                           : openBugCount > 0
-                            ? 'bg-rose-500/25 text-rose-300 border border-rose-500/40'
+                            ? 'bg-[#C8191E] text-white border border-[#E0242A]'
                             : 'bg-slate-800 text-slate-400'
                       }`}>
                         {openBugCount}
@@ -5559,13 +6180,13 @@
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
                   <div>
                     <h3 className="text-base font-bold text-white flex items-center gap-2">
-                      <span>🐞 Bug Reports &amp; Member Feedback</span>
-                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                      <span>🐞 Bug Reports &amp; Committee Inbox</span>
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#E8B931]/15 border border-[#E8B931]/40 text-[#E8B931]">
                         {openCount} Open
                       </span>
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Review bug reports, mobile layout issues, and feature ideas submitted from the footer form.
+                      Review general enquiries from Contact Us, bug reports, mobile layout issues, and feature ideas.
                     </p>
                   </div>
 
@@ -6146,6 +6767,159 @@
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      );
+    }
+
+    // --- COMPONENT: CONTACT THE HERD THE NERDS COMMITTEE MODAL ---
+    function ContactUsModal({ currentUser, onNotify, onClose, onSubmit }) {
+      const CLUB_DISCORD_URL = 'https://discord.com/app';
+      const [senderName, setSenderName] = useState(currentUser?.display_name || '');
+      const [message, setMessage] = useState('');
+      const [copiedDiscord, setCopiedDiscord] = useState(false);
+      const [submitting, setSubmitting] = useState(false);
+      const [errorMsg, setErrorMsg] = useState('');
+
+      const handleCopyDiscordUrl = async () => {
+        try {
+          await navigator.clipboard.writeText(CLUB_DISCORD_URL);
+          setCopiedDiscord(true);
+          onNotify('Copied Discord link to clipboard!');
+          setTimeout(() => setCopiedDiscord(false), 2500);
+        } catch (_err) {
+          onNotify(`Discord link: ${CLUB_DISCORD_URL}`, 'info');
+        }
+      };
+
+      const handleSend = async (e) => {
+        e.preventDefault();
+        setErrorMsg('');
+        if (!message.trim()) {
+          setErrorMsg('Please enter your message for the committee.');
+          return;
+        }
+        setSubmitting(true);
+        const result = await onSubmit({
+          senderName: senderName.trim(),
+          message: message.trim()
+        });
+        setSubmitting(false);
+        if (!result?.ok) {
+          setErrorMsg(result?.error || 'Could not send your message. Please try again.');
+        }
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 bg-[#0A0E17]/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#131A29] border border-[#E8B931]/30 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-3">
+                <img
+                  src="/logo.png"
+                  alt="Herd the Nerds Crest"
+                  className="h-10 w-auto object-contain drop-shadow-[0_2px_6px_rgba(232,185,49,0.25)] shrink-0"
+                />
+                <div>
+                  <h3 className="text-lg font-bold text-white">✉️ Contact the Herd the Nerds Committee</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Questions about club nights, joining, terrain, or events? Reach us on Discord or send a message below.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close modal"
+                className="text-slate-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Club Discord Server Card */}
+            <div className="bg-[#0A0E17] border border-slate-800 rounded-xl p-4 space-y-2.5">
+              <div className="text-xs font-bold uppercase tracking-wider text-[#E8B931]">
+                💬 Herd the Nerds Discord Server
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                The fastest way to chat with members, arrange matches, and message the committee is on our club Discord server.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <a
+                  href={CLUB_DISCORD_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 min-w-[140px] text-center px-3.5 py-2 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white text-xs font-bold shadow transition"
+                >
+                  💬 Open Discord
+                </a>
+                <button
+                  type="button"
+                  onClick={handleCopyDiscordUrl}
+                  className="flex-1 min-w-[140px] px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-bold transition"
+                >
+                  {copiedDiscord ? '✓ Copied Link!' : '📋 Copy Discord Link'}
+                </button>
+              </div>
+            </div>
+
+            {/* Direct Message Form (Routes into bug_reports with General Enquiry / Contact Us) */}
+            <form onSubmit={handleSend} className="space-y-4">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                📨 Send Message to Committee
+              </div>
+
+              {errorMsg && (
+                <div className="bg-rose-950/80 border border-[#C8191E]/60 rounded-xl px-3.5 py-2.5 text-xs text-rose-200 font-semibold">
+                  ⚠️ {errorMsg}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-400 mb-1.5">
+                  Your Name / Discord <span className="text-slate-500 font-normal normal-case">(optional)</span>
+                </label>
+                <input
+                  type="text"
+                  value={senderName}
+                  onChange={(e) => setSenderName(e.target.value)}
+                  placeholder="e.g., Sam or @sam_tabletop"
+                  className="w-full bg-[#0A0E17] border border-slate-700 focus:border-[#0B4F9F] rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-400 mb-1.5">
+                  Message <span className="text-[#C8191E]">*</span>
+                </label>
+                <textarea
+                  required
+                  rows={4}
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  placeholder="Ask a question, suggest a game night event, or send a note to the committee..."
+                  className="w-full bg-[#0A0E17] border border-slate-700 focus:border-[#0B4F9F] rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 outline-none resize-y"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-5 py-2 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] text-white text-xs font-bold shadow-lg shadow-[#0B4F9F]/25 transition disabled:opacity-50"
+                >
+                  {submitting ? 'Sending...' : '✉️ Send Message to Committee'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       );

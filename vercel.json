@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    { "source": "/logo.png", "destination": "/public/logo.png" },
+    { "source": "/logo-icon.jpg", "destination": "/public/logo-icon.jpg" },
+    { "source": "/code-of-conduct.pdf", "destination": "/public/code-of-conduct.pdf" },
+    { "source": "/manifest.json", "destination": "/public/manifest.json" }
+  ]
+}

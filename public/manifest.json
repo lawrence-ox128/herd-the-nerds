@@ -1,0 +1,23 @@
+{
+  "name": "Herd the Nerds — Club Night & Table Allocations",
+  "short_name": "Herd the Nerds",
+  "description": "Fortnightly Thursday tabletop gaming club night table bookings, Find a Buddy matchmaking, and member roster.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0A0E17",
+  "theme_color": "#0B4F9F",
+  "icons": [
+    {
+      "src": "/logo-icon.jpg",
+      "sizes": "192x192",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/logo-icon.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}
