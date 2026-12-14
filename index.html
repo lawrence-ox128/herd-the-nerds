@@ -13,6 +13,7 @@
   <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
   <style>
     :root {
       --htn-bg: #0A0E17;
@@ -41,6 +42,7 @@
     const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlseXZxdmh6YmN1aXlkcmR3cmJyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTMxMzAwNTUsImV4cCI6MjEwODcwNjA1NX0.2ZdKQ8LjOfnxQFsqKqItfs62WGg-qvSDQbldUxjPxpw";
     const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
     const CLUB_ID = "00000000-0000-0000-0000-000000000001";
+    const TURNSTILE_SITE_KEY = "0x4AAAAAAGv2uCuKK25ZP8bK";
 
     // --- DATE HELPERS (UTC-SAFE) ---
     function getTodayIsoDate() {
@@ -231,6 +233,7 @@
       const [isLfgModalOpen, setIsLfgModalOpen] = useState(false);
       const [editingLfgPost, setEditingLfgPost] = useState(null);
       const [myNextUpcomingGame, setMyNextUpcomingGame] = useState(null); // { booking, night }
+      const [myBookedNightsMap, setMyBookedNightsMap] = useState({}); // { [nightId]: { id, table_number, status, club_night_id } }
       const [challengeTargetPost, setChallengeTargetPost] = useState(null);
       const [cancelModalBooking, setCancelModalBooking] = useState(null);
       const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
@@ -246,6 +249,7 @@
       const [viewingMemberProfile, setViewingMemberProfile] = useState(null);
       const [bugReports, setBugReports] = useState([]);
       const [bugReportsLoading, setBugReportsLoading] = useState(false);
+      const [myTicketsRefreshKey, setMyTicketsRefreshKey] = useState(0);
       const isSigningUpRef = useRef(false);
       const isPasswordRecoveryRef = useRef(false);
 
@@ -606,6 +610,7 @@
         if (isAdmin) {
           fetchBugReports();
         }
+        setMyTicketsRefreshKey(k => k + 1);
         setIsBugReportModalOpen(false);
         showStatusNotice('Thanks! Your report has been sent to the club committee.');
         return { ok: true };
@@ -624,7 +629,8 @@
           description: cleanMessage,
           page_context: `Contact Us | Tab: ${activeTab} | Night: ${selectedNight?.label || 'None'}`,
           device_info: navigator.userAgent,
-          status: 'open'
+          status: 'open',
+          is_public: false
         }]);
 
         if (error) {
@@ -635,6 +641,7 @@
         if (isAdmin) {
           fetchBugReports();
         }
+        setMyTicketsRefreshKey(k => k + 1);
         setIsContactModalOpen(false);
         showStatusNotice('Message sent! The Herd the Nerds Committee will see it in their inbox.');
         return { ok: true };
@@ -651,7 +658,48 @@
           return;
         }
         setBugReports(prev => prev.map(r => (r.id === report.id ? { ...r, status: nextStatus } : r)));
+        setMyTicketsRefreshKey(k => k + 1);
         showStatusNotice(nextStatus === 'resolved' ? 'Bug report marked as resolved.' : 'Bug report reopened.');
+      };
+
+      const handleSaveBugReportReply = async (report, replyText) => {
+        if (!isAdmin || !report?.id) return { ok: false };
+        const cleanReply = String(replyText || '').trim();
+        const payload = cleanReply
+          ? { admin_reply: cleanReply, replied_at: new Date().toISOString() }
+          : { admin_reply: null, replied_at: null };
+        const { error } = await supabase
+          .from('bug_reports')
+          .update(payload)
+          .eq('id', report.id);
+        if (error) {
+          showStatusNotice(`Could not save reply: ${error.message}`, 'error');
+          return { ok: false, error: error.message };
+        }
+        setBugReports(prev => prev.map(r => (r.id === report.id ? { ...r, ...payload } : r)));
+        setMyTicketsRefreshKey(k => k + 1);
+        showStatusNotice(cleanReply ? 'Committee reply saved.' : 'Committee reply cleared.');
+        return { ok: true };
+      };
+
+      const handleToggleBugReportPublic = async (report, nextIsPublic) => {
+        if (!isAdmin || !report?.id) return;
+        const flag = Boolean(nextIsPublic);
+        const { error } = await supabase
+          .from('bug_reports')
+          .update({ is_public: flag })
+          .eq('id', report.id);
+        if (error) {
+          showStatusNotice(`Could not update visibility: ${error.message}`, 'error');
+          return;
+        }
+        setBugReports(prev => prev.map(r => (r.id === report.id ? { ...r, is_public: flag } : r)));
+        setMyTicketsRefreshKey(k => k + 1);
+        showStatusNotice(
+          flag
+            ? 'Published to the public Known Issues tracker.'
+            : 'Set to Private (visible only to the reporter and committee).'
+        );
       };
 
       const handleDeleteBugReport = (report) => {
@@ -672,6 +720,7 @@
               return;
             }
             setBugReports(prev => prev.filter(r => r.id !== report.id));
+            setMyTicketsRefreshKey(k => k + 1);
             showStatusNotice('Bug report deleted.');
           }
         });
@@ -695,17 +744,31 @@
       const fetchNightBookingsLive = async (nightId) => {
         const { data } = await supabase
           .from('table_bookings')
-          .select('id, table_number, status, players:booking_players(player_id, is_guest)')
+          .select('id, table_number, host_id, status, players:booking_players(player_id, is_guest, invite_status)')
           .eq('club_night_id', nightId)
           .neq('status', 'cancelled');
         return data || [];
       };
 
-      // Duplicate Booking Guard Helper: returns existing booking if user is already seated on that date
-      const findExistingBookingForUserOnNight = async (userId, nightId) => {
+      // Duplicate Booking Guard Helper: returns existing booking if user is already hosting or seated on that date
+      const findExistingBookingForUserOnNight = async (userId, nightId, excludeBookingId = null) => {
         const nightBookings = await fetchNightBookingsLive(nightId);
-        return nightBookings.find(b => b.players?.some(p => p.player_id === userId && !p.is_guest)) || null;
+        return nightBookings.find(b => {
+          if (excludeBookingId && String(b.id) === String(excludeBookingId)) return false;
+          const isHost = b.host_id === userId;
+          const isSeated = b.players?.some(p => p.player_id === userId && !p.is_guest);
+          return isHost || isSeated;
+        }) || null;
       };
+
+      // Detect if currentUser is already hosting or seated on the currently selected club night
+      const existingNightBooking = useMemo(() => {
+        if (!currentUser || !selectedNight) return null;
+        return currentNightBookings.find(b =>
+          b.host_id === currentUser.id ||
+          b.players?.some(p => p.player_id === currentUser.id && !p.is_guest)
+        ) || null;
+      }, [currentUser, selectedNight, currentNightBookings]);
 
       // Incoming Challenges
       const myIncomingChallenges = useMemo(() => {
@@ -716,25 +779,43 @@
         );
       }, [bookings, currentUser]);
 
-      // Track current user's very next upcoming club night game (for "Your Table Tonight / Next Game" banner)
+      // Track current user's upcoming bookings across all upcoming nights (for Quick-Banner + one-table-per-night guards)
       useEffect(() => {
         let cancelled = false;
         const loadMyNextUpcomingGame = async () => {
           if (!currentUser?.id || upcomingClubNights.length === 0) {
-            if (!cancelled) setMyNextUpcomingGame(null);
+            if (!cancelled) {
+              setMyNextUpcomingGame(null);
+              setMyBookedNightsMap({});
+            }
             return;
           }
 
           const upcomingIds = upcomingClubNights.map(n => n.id);
-          const { data: mySeats } = await supabase
-            .from('booking_players')
-            .select('booking_id')
-            .eq('player_id', currentUser.id)
-            .eq('is_guest', false);
+          const [{ data: mySeats }, { data: myHosted }] = await Promise.all([
+            supabase
+              .from('booking_players')
+              .select('booking_id')
+              .eq('player_id', currentUser.id)
+              .eq('is_guest', false),
+            supabase
+              .from('table_bookings')
+              .select('id')
+              .eq('host_id', currentUser.id)
+              .in('club_night_id', upcomingIds)
+              .neq('status', 'cancelled')
+          ]);
 
-          const bookingIds = [...new Set((mySeats || []).map(s => s.booking_id).filter(Boolean))];
+          const bookingIds = [...new Set([
+            ...(mySeats || []).map(s => s.booking_id),
+            ...(myHosted || []).map(h => h.id)
+          ].filter(Boolean))];
+
           if (bookingIds.length === 0) {
-            if (!cancelled) setMyNextUpcomingGame(null);
+            if (!cancelled) {
+              setMyNextUpcomingGame(null);
+              setMyBookedNightsMap({});
+            }
             return;
           }
 
@@ -752,8 +833,22 @@
           if (cancelled) return;
           if (!Array.isArray(myBookings) || myBookings.length === 0) {
             setMyNextUpcomingGame(null);
+            setMyBookedNightsMap({});
             return;
           }
+
+          const nextMap = {};
+          myBookings.forEach(b => {
+            if (b?.club_night_id) {
+              nextMap[String(b.club_night_id)] = {
+                id: b.id,
+                table_number: b.table_number,
+                status: b.status,
+                club_night_id: b.club_night_id
+              };
+            }
+          });
+          setMyBookedNightsMap(nextMap);
 
           const enriched = myBookings
             .map(b => ({ booking: b, night: clubNightsById.get(String(b.club_night_id)) }))
@@ -805,11 +900,8 @@
 
       const myTableBannerInfo = useMemo(() => {
         if (!currentUser) return null;
-        const onSelected = selectedNight
-          ? currentNightBookings.find(b => b.players?.some(p => p.player_id === currentUser.id && !p.is_guest))
-          : null;
-        if (onSelected && selectedNight) {
-          return { booking: onSelected, night: selectedNight, isSelectedNight: true };
+        if (existingNightBooking && selectedNight) {
+          return { booking: existingNightBooking, night: selectedNight, isSelectedNight: true };
         }
         if (myNextUpcomingGame?.booking && myNextUpcomingGame?.night) {
           return {
@@ -819,7 +911,7 @@
           };
         }
         return null;
-      }, [currentUser, selectedNight, currentNightBookings, myNextUpcomingGame]);
+      }, [currentUser, selectedNight, existingNightBooking, myNextUpcomingGame]);
 
       // --- ACTIONS: TABLE BOOKINGS ---
       const handleCreateTableBooking = async (formData) => {
@@ -828,17 +920,16 @@
           return { ok: false };
         }
 
-        // Duplicate Booking Guard for regular members (admins can bypass)
+        // Strict One-Table-Per-Night Guard
         const liveNightBookings = await fetchNightBookingsLive(formData.nightId);
-        if (!isAdmin) {
-          const existing = liveNightBookings.find(b =>
-            b.players?.some(p => p.player_id === currentUser.id && !p.is_guest)
-          );
-          if (existing) {
-            const msg = `You are already booked onto Table #${existing.table_number} for this club night. Please leave your current table first.`;
-            showStatusNotice(msg, 'error');
-            return { ok: false, error: msg };
-          }
+        const existing = liveNightBookings.find(b =>
+          b.host_id === currentUser.id ||
+          b.players?.some(p => p.player_id === currentUser.id && !p.is_guest)
+        );
+        if (existing) {
+          const msg = `Already booked on Table #${existing.table_number} tonight. Please leave or cancel your current table before booking another.`;
+          showStatusNotice(msg, 'error');
+          return { ok: false, error: msg };
         }
 
         const usedNumbers = liveNightBookings.map(b => b.table_number);
@@ -904,13 +995,20 @@
           .single();
 
         if (bookingErr) {
-          const msg = 'Error booking table: ' + bookingErr.message;
+          const msg = bookingErr.message || 'Error booking table.';
           showStatusNotice(msg, 'error');
           return { ok: false, error: msg };
         }
 
         const rowsWithId = playersToInsert.map(p => ({ ...p, booking_id: bookingData.id }));
-        await supabase.from('booking_players').insert(rowsWithId);
+        const { error: playersErr } = await supabase.from('booking_players').insert(rowsWithId);
+        if (playersErr) {
+          await supabase.from('table_bookings').delete().eq('id', bookingData.id);
+          const msg = playersErr.message || 'Could not seat player(s) at this table.';
+          showStatusNotice(msg, 'error');
+          fetchBookings();
+          return { ok: false, error: msg };
+        }
 
         setIsBookModalOpen(false);
         setSelectedNightId(formData.nightId);
@@ -928,7 +1026,7 @@
       };
 
       const handleUpdateTableBooking = async (bookingId, updatedFields) => {
-        await supabase
+        const { error } = await supabase
           .from('table_bookings')
           .update({
             game_system_id: updatedFields.systemId,
@@ -936,6 +1034,11 @@
             game_notes: updatedFields.notes
           })
           .eq('id', bookingId);
+
+        if (error) {
+          showStatusNotice(error.message || 'Could not update table booking.', 'error');
+          return;
+        }
 
         setEditingBooking(null);
         fetchBookings();
@@ -949,15 +1052,15 @@
 
         const isGuestPass = Boolean(guestNameInput);
 
-        // Duplicate Booking Guard when a regular member joins an open seat
-        if (!isGuestPass && !isAdmin) {
+        // Strict One-Table-Per-Night Guard when a member joins an open seat
+        if (!isGuestPass) {
           const targetBooking = bookings.find(b => b.id === bookingId);
           const targetNightId = targetBooking?.club_night_id || selectedNightId;
           if (targetNightId) {
             const existing = await findExistingBookingForUserOnNight(currentUser.id, targetNightId);
             if (existing) {
               showStatusNotice(
-                `You are already booked onto Table #${existing.table_number} for this club night. Please leave your current table first.`,
+                `Already booked on Table #${existing.table_number} tonight. Please leave or cancel your current table before joining another.`,
                 'error'
               );
               return;
@@ -969,7 +1072,7 @@
           ? `${guestNameInput} (Guest of ${currentUser.display_name.split(' ')[0]})`
           : currentUser.display_name;
 
-        await supabase.from('booking_players').insert([{
+        const { error } = await supabase.from('booking_players').insert([{
           booking_id: bookingId,
           player_id: isGuestPass ? null : currentUser.id,
           is_guest: isGuestPass,
@@ -977,6 +1080,11 @@
           brought_by: isGuestPass ? currentUser.id : null,
           invite_status: 'confirmed'
         }]);
+
+        if (error) {
+          showStatusNotice(error.message || 'Could not join table.', 'error');
+          return;
+        }
 
         fetchBookings();
       };
@@ -1061,23 +1169,25 @@
       const handleIssueChallenge = async ({ post, nightId, systemId, systemName, notes }) => {
         if (!currentUser) {
           openAuthModal('login');
-          return;
+          return { ok: false, error: 'Please log in first.' };
         }
 
-        // Duplicate Booking Guard for regular members
+        if (!nightId) {
+          const msg = 'Please select an available Thursday where you are not already booked.';
+          showStatusNotice(msg, 'error');
+          return { ok: false, error: msg };
+        }
+
+        // Strict One-Table-Per-Night Guard
         const liveNightBookings = await fetchNightBookingsLive(nightId);
-        if (!isAdmin) {
-          const existing = liveNightBookings.find(b =>
-            b.players?.some(p => p.player_id === currentUser.id && !p.is_guest)
-          );
-          if (existing) {
-            showStatusNotice(
-              `You are already booked onto Table #${existing.table_number} for this club night. Please leave your current table first.`,
-              'error'
-            );
-            setChallengeTargetPost(null);
-            return;
-          }
+        const existing = liveNightBookings.find(b =>
+          b.host_id === currentUser.id ||
+          b.players?.some(p => p.player_id === currentUser.id && !p.is_guest)
+        );
+        if (existing) {
+          const msg = `You are already booked on Table #${existing.table_number} for this club night. Please leave or cancel your existing table first.`;
+          showStatusNotice(msg, 'error');
+          return { ok: false, error: msg };
         }
 
         const usedNumbers = liveNightBookings.map(b => b.table_number);
@@ -1092,8 +1202,9 @@
         }
 
         if (!nextTableNum) {
-          showStatusNotice('No tables left on that date!', 'error');
-          return;
+          const msg = 'No tables left on that date!';
+          showStatusNotice(msg, 'error');
+          return { ok: false, error: msg };
         }
 
         const challengee = getUser(post.user_id);
@@ -1113,20 +1224,30 @@
           .single();
 
         if (bErr) {
-          showStatusNotice('Error sending challenge: ' + bErr.message, 'error');
-          return;
+          const msg = bErr.message || 'Error sending challenge.';
+          showStatusNotice(msg, 'error');
+          return { ok: false, error: msg };
         }
 
-        await supabase.from('booking_players').insert([
+        const { error: pErr } = await supabase.from('booking_players').insert([
           { booking_id: bookingData.id, player_id: currentUser.id, is_guest: false, guest_name: currentUser.display_name, invite_status: 'confirmed' },
           { booking_id: bookingData.id, player_id: post.user_id, is_guest: false, guest_name: challengee.display_name, invite_status: 'invited_challenged' }
         ]);
+
+        if (pErr) {
+          await supabase.from('table_bookings').delete().eq('id', bookingData.id);
+          const msg = pErr.message || 'Could not reserve challenge seats on that date.';
+          showStatusNotice(msg, 'error');
+          fetchBookings();
+          return { ok: false, error: msg };
+        }
 
         setChallengeTargetPost(null);
         fetchBookings();
 
         const channel = getSystemChannel(systemName);
         pushNotification('discord', channel, `⚔️ CHALLENGE: ${currentUser.display_name} challenged ${challengee.display_name} to ${systemName} on Table #${nextTableNum}!`);
+        return { ok: true };
       };
 
       // Auto-clear a booked club_night_id from active LFG posts (updates if dates remain, deletes if empty)
@@ -1182,6 +1303,11 @@
       };
 
       const handleRespondToChallenge = async (bookingId, accept) => {
+        if (!currentUser) {
+          openAuthModal('login');
+          return;
+        }
+
         if (accept) {
           let targetBooking = bookings.find(b => b.id === bookingId);
           if (!targetBooking) {
@@ -1193,14 +1319,39 @@
             targetBooking = bRow || null;
           }
 
-          await supabase.from('table_bookings').update({ status: 'confirmed' }).eq('id', bookingId);
-          await supabase.from('booking_players')
+          // Strict One-Table-Per-Night Check before accepting an incoming challenge
+          const nightId = targetBooking?.club_night_id;
+          if (nightId) {
+            const conflictingBooking = await findExistingBookingForUserOnNight(currentUser.id, nightId, bookingId);
+            if (conflictingBooking) {
+              showStatusNotice(
+                `You are already booked on Table #${conflictingBooking.table_number} for this club night. Please leave or cancel your existing table before accepting this challenge.`,
+                'error'
+              );
+              return;
+            }
+          }
+
+          const { error: bookingUpdateErr } = await supabase
+            .from('table_bookings')
+            .update({ status: 'confirmed' })
+            .eq('id', bookingId);
+          if (bookingUpdateErr) {
+            showStatusNotice(bookingUpdateErr.message || 'Could not accept challenge.', 'error');
+            return;
+          }
+
+          const { error: playerUpdateErr } = await supabase
+            .from('booking_players')
             .update({ invite_status: 'confirmed' })
             .eq('booking_id', bookingId)
             .eq('player_id', currentUser.id);
+          if (playerUpdateErr) {
+            showStatusNotice(playerUpdateErr.message || 'Could not confirm your seat on this challenge.', 'error');
+            return;
+          }
 
           // Auto-clear the booked club night from the challenged player's (and host's if permitted) LFG post
-          const nightId = targetBooking?.club_night_id;
           const { clearedCount } = await clearBookedDateFromLfgPosts(
             [currentUser?.id, targetBooking?.host_id].filter(Boolean),
             nightId
@@ -1212,7 +1363,11 @@
             showStatusNotice('Challenge accepted! Your table is now confirmed.');
           }
         } else {
-          await supabase.from('table_bookings').delete().eq('id', bookingId);
+          const { error: declineErr } = await supabase.from('table_bookings').delete().eq('id', bookingId);
+          if (declineErr) {
+            showStatusNotice(declineErr.message || 'Could not decline challenge.', 'error');
+            return;
+          }
           showStatusNotice('Challenge declined and pending table released.', 'info');
         }
         fetchBookings();
@@ -1787,10 +1942,10 @@
 
           {/* CONFIRMATION / ALERT NOTICE BANNER */}
           {statusNotice && (
-            <div className={`border-b px-4 py-3 ${
+            <div className={`sticky top-[64px] z-40 border-b px-4 py-3 shadow-lg backdrop-blur-md ${
               statusNotice.type === 'error'
-                ? 'bg-rose-950/85 border-rose-500/40'
-                : 'bg-emerald-950/80 border-emerald-500/40'
+                ? 'bg-rose-950/95 border-rose-500/50'
+                : 'bg-emerald-950/90 border-emerald-500/45'
             }`}>
               <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
                 <div className={`text-xs sm:text-sm font-semibold flex items-center gap-2 ${
@@ -1934,13 +2089,23 @@
                   </div>
                     <button
                       onClick={() => {
+                        if (existingNightBooking) return;
                         if (!currentUser) openAuthModal('login');
                         else setIsBookModalOpen(true);
                       }}
-                      disabled={tablesRemaining === 0}
-                      className="px-5 py-2.5 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/30 border border-[#E8B931]/25 transition flex items-center gap-2"
+                      disabled={tablesRemaining === 0 || Boolean(existingNightBooking)}
+                      title={existingNightBooking ? `Already booked on Table #${existingNightBooking.table_number} tonight` : undefined}
+                      className={`px-5 py-2.5 rounded-xl font-bold text-sm transition flex items-center gap-2 ${
+                        existingNightBooking
+                          ? 'bg-slate-800/90 text-slate-400 border border-slate-700 cursor-not-allowed opacity-80'
+                          : 'bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-50 text-white shadow-lg shadow-[#0B4F9F]/30 border border-[#E8B931]/25'
+                      }`}
                     >
-                      <span>➕ Book a Club Table</span>
+                      <span>
+                        {existingNightBooking
+                          ? `🔒 Already booked on Table #${existingNightBooking.table_number} tonight`
+                          : '➕ Book a Club Table'}
+                      </span>
                     </button>
                 </div>
 
@@ -2153,12 +2318,24 @@
                                 : '👋 Leave Table'}
                             </button>
                           ) : seatsLeft > 0 && !isPending ? (
-                            <button
-                              onClick={() => handleJoinTable(booking.id)}
-                              className="w-full py-2 px-3 rounded-xl bg-[#C8191E] hover:bg-[#E0242A] text-white font-bold text-xs shadow transition"
-                            >
-                              ➕ Join Table
-                            </button>
+                            existingNightBooking ? (
+                              <button
+                                type="button"
+                                disabled
+                                title={`Already booked on Table #${existingNightBooking.table_number} tonight`}
+                                className="w-full py-2 px-3 rounded-xl bg-slate-800/80 text-slate-400 border border-slate-700/80 font-bold text-xs cursor-not-allowed opacity-75"
+                              >
+                                🔒 Already booked on Table #{existingNightBooking.table_number} tonight
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleJoinTable(booking.id)}
+                                className="w-full py-2 px-3 rounded-xl bg-[#C8191E] hover:bg-[#E0242A] text-white font-bold text-xs shadow transition"
+                              >
+                                ⚔️ Join / Challenge
+                              </button>
+                            )
                           ) : (
                             <span className="text-xs text-slate-500 w-full text-center py-1">
                               {isPending ? 'Awaiting Challenge Response' : 'Table Full'}
@@ -2182,20 +2359,40 @@
                   {/* Empty Slot CTA Card */}
                   {tablesRemaining > 0 && (
                     <button
+                      type="button"
+                      disabled={Boolean(existingNightBooking)}
+                      title={existingNightBooking ? `Already booked on Table #${existingNightBooking.table_number} tonight` : undefined}
                       onClick={() => {
+                        if (existingNightBooking) return;
                         if (!currentUser) openAuthModal('login');
                         else setIsBookModalOpen(true);
                       }}
-                      className="rounded-2xl border-2 border-dashed border-slate-800 hover:border-amber-500/60 bg-slate-900/30 hover:bg-slate-900/60 p-6 flex flex-col items-center justify-center text-center group transition min-h-[250px]"
+                      className={`rounded-2xl border-2 border-dashed p-6 flex flex-col items-center justify-center text-center transition min-h-[250px] ${
+                        existingNightBooking
+                          ? 'border-slate-800 bg-slate-900/20 opacity-60 cursor-not-allowed'
+                          : 'border-slate-800 hover:border-amber-500/60 bg-slate-900/30 hover:bg-slate-900/60 group'
+                      }`}
                     >
-                      <div className="w-12 h-12 rounded-full bg-slate-800 group-hover:bg-amber-500 group-hover:text-slate-950 text-amber-400 flex items-center justify-center text-2xl mb-3 transition">
-                        +
+                      <div className={`w-12 h-12 rounded-full flex items-center justify-center text-2xl mb-3 transition ${
+                        existingNightBooking
+                          ? 'bg-slate-800/80 text-slate-500'
+                          : 'bg-slate-800 group-hover:bg-amber-500 group-hover:text-slate-950 text-amber-400'
+                      }`}>
+                        {existingNightBooking ? '🔒' : '+'}
                       </div>
-                      <h4 className="text-base font-bold text-white group-hover:text-amber-400 transition">
-                        Claim One of {tablesRemaining} Remaining Tables
+                      <h4 className={`text-base font-bold transition ${
+                        existingNightBooking
+                          ? 'text-slate-400'
+                          : 'text-white group-hover:text-amber-400'
+                      }`}>
+                        {existingNightBooking
+                          ? `Already booked on Table #${existingNightBooking.table_number} tonight`
+                          : `Claim One of ${tablesRemaining} Remaining Tables`}
                       </h4>
                       <p className="text-xs text-slate-400 max-w-xs mt-1">
-                        Host an open game, book for you and a club opponent, or register a non-member Guest pass.
+                        {existingNightBooking
+                          ? 'One table per member per club night. Leave or cancel your current table first if you want to book a different one.'
+                          : 'Host an open game, book for you and a club opponent, or register a non-member Guest pass.'}
                       </p>
                     </button>
                   )}
@@ -2452,6 +2649,7 @@
                   setIsLfgModalOpen(true);
                 }}
                 onAddToCalendar={(booking, nightObj) => handleAddBookingToCalendar(booking, nightObj)}
+                ticketsRefreshKey={myTicketsRefreshKey}
               />
             )}
 
@@ -2518,6 +2716,8 @@
                 bugReportsLoading={bugReportsLoading}
                 onRefreshBugReports={fetchBugReports}
                 onUpdateBugReportStatus={handleUpdateBugReportStatus}
+                onSaveBugReportReply={handleSaveBugReportReply}
+                onToggleBugReportPublic={handleToggleBugReportPublic}
                 onDeleteBugReport={handleDeleteBugReport}
                 onNotify={showStatusNotice}
                 onRefresh={fetchInitialData}
@@ -2591,6 +2791,7 @@
               systems={systems}
               users={users}
               currentUserId={currentUser?.id}
+              myBookedNightsMap={myBookedNightsMap}
               onClose={() => setIsBookModalOpen(false)}
               onSubmit={handleCreateTableBooking}
             />
@@ -2613,6 +2814,7 @@
               challengee={getUser(challengeTargetPost.user_id)}
               clubNights={upcomingClubNights}
               systems={systems}
+              myBookedNightsMap={myBookedNightsMap}
               getBookingsForNight={getBookingsForNight}
               getSystemChannel={getSystemChannel}
               onClose={() => setChallengeTargetPost(null)}
@@ -2822,8 +3024,12 @@
     }
 
     // --- COMPONENT: BOOK TABLE MODAL ---
-    function BookTableModal({ clubNights, defaultNightId, systems, users, currentUserId, onClose, onSubmit }) {
-      const [nightId, setNightId] = useState(defaultNightId);
+    function BookTableModal({ clubNights, defaultNightId, systems, users, currentUserId, myBookedNightsMap = {}, onClose, onSubmit }) {
+      const [nightId, setNightId] = useState(() => {
+        if (defaultNightId && !myBookedNightsMap[String(defaultNightId)]) return defaultNightId;
+        const firstUnbooked = clubNights.find(n => !myBookedNightsMap[String(n.id)]);
+        return firstUnbooked?.id || defaultNightId || clubNights[0]?.id || '';
+      });
       const [systemId, setSystemId] = useState(systems[0]?.id || '');
       const [maxPlayers, setMaxPlayers] = useState(2);
       const [joinType, setJoinType] = useState('open_lobby');
@@ -2834,6 +3040,7 @@
       const [submitting, setSubmitting] = useState(false);
 
       const selectedSys = systems.find(s => s.id === systemId);
+      const selectedNightExistingBooking = nightId ? myBookedNightsMap[String(nightId)] : null;
 
       const handleSysChange = (newSysId) => {
         setSystemId(newSysId);
@@ -2843,6 +3050,10 @@
 
       const handleConfirmBooking = async () => {
         setFormError('');
+        if (selectedNightExistingBooking) {
+          setFormError(`Already booked on Table #${selectedNightExistingBooking.table_number} on this club night. Please choose another date or leave your existing table first.`);
+          return;
+        }
         setSubmitting(true);
         const res = await onSubmit({ nightId, systemId, systemName: selectedSys?.name, maxPlayers, joinType, opponentId, guestName, notes });
         setSubmitting(false);
@@ -2868,9 +3079,21 @@
             <div className="space-y-4">
               <div>
                 <label className="block text-xs font-bold uppercase text-slate-400 mb-1">1. Club Night Date</label>
-                <select value={nightId} onChange={(e) => setNightId(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white">
-                  {clubNights.map(n => <option key={n.id} value={n.id}>{n.label}</option>)}
+                <select value={nightId} onChange={(e) => { setFormError(''); setNightId(e.target.value); }} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white">
+                  {clubNights.map(n => {
+                    const booked = myBookedNightsMap[String(n.id)];
+                    return (
+                      <option key={n.id} value={n.id} disabled={Boolean(booked)}>
+                        {booked ? `${n.label} — Already Booked (Table #${booked.table_number})` : n.label}
+                      </option>
+                    );
+                  })}
                 </select>
+                {selectedNightExistingBooking && (
+                  <p className="text-[11px] text-amber-300 mt-1.5 font-semibold">
+                    🔒 Already booked on Table #{selectedNightExistingBooking.table_number} on this date.
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -2931,8 +3154,8 @@
               <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold">Cancel</button>
               <button
                 onClick={handleConfirmBooking}
-                disabled={submitting}
-                className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-xs shadow-lg"
+                disabled={submitting || Boolean(selectedNightExistingBooking)}
+                className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs shadow-lg"
               >
                 {submitting ? 'Checking Availability...' : 'Confirm & Book Table'}
               </button>
@@ -2984,36 +3207,102 @@
     }
 
     // --- COMPONENT: CHALLENGE PLAYER MODAL ---
-    function ChallengePlayerModal({ post, challengee, clubNights, systems, getBookingsForNight, getSystemChannel, onClose, onSubmit }) {
-      const challengeeAvailableNights = clubNights.filter(n => (post.available_night_ids || []).includes(n.id));
-      const [nightId, setNightId] = useState(challengeeAvailableNights[0]?.id || clubNights[0]?.id);
+    function ChallengePlayerModal({ post, challengee, clubNights, systems, myBookedNightsMap = {}, getBookingsForNight, getSystemChannel, onClose, onSubmit }) {
+      const challengeeAvailableNights = clubNights.filter(n => (post.available_night_ids || []).map(String).includes(String(n.id)));
+      const selectableNights = challengeeAvailableNights.filter(n => !myBookedNightsMap[String(n.id)]);
+      const [nightId, setNightId] = useState(() => selectableNights[0]?.id || '');
       const [systemName, setSystemName] = useState(post.games?.[0]?.systemName || systems[0]?.name);
       const [notes, setNotes] = useState('');
+      const [formError, setFormError] = useState('');
+      const [submitting, setSubmitting] = useState(false);
 
       const matchedSys = systems.find(s => s.name === systemName);
+      const selectedAlreadyBooked = nightId ? Boolean(myBookedNightsMap[String(nightId)]) : false;
+      const allDatesAlreadyBooked = challengeeAvailableNights.length > 0 && selectableNights.length === 0;
+
+      const handleChallengeSubmit = async () => {
+        setFormError('');
+        if (!nightId || selectedAlreadyBooked) {
+          setFormError('Please select a Thursday where you do not already have a table booked.');
+          return;
+        }
+        setSubmitting(true);
+        const res = await onSubmit({ post, nightId, systemId: matchedSys?.id, systemName, notes });
+        setSubmitting(false);
+        if (res && res.error) {
+          setFormError(res.error);
+        }
+      };
 
       return (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-amber-500/50 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-[#0A0E17]/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#131A29] border border-[#E8B931]/40 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
-                <h3 className="text-lg font-bold text-amber-400">⚔️ Challenge {challengee.display_name}</h3>
+                <h3 className="text-lg font-bold text-[#E8B931]">⚔️ Challenge {challengee.display_name}</h3>
                 <p className="text-xs text-slate-400">Routes alert to {getSystemChannel(systemName)} and reserves a table.</p>
               </div>
               <button onClick={onClose} className="text-slate-400 hover:text-white text-sm">✕</button>
             </div>
+
+            {formError && (
+              <div className="bg-rose-950/75 border border-rose-600/60 text-rose-200 rounded-xl px-3.5 py-2.5 text-xs font-medium">
+                ⚠️ {formError}
+              </div>
+            )}
+
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-bold uppercase text-amber-300 mb-1">1. Select Date</label>
-                <select value={nightId} onChange={(e) => setNightId(e.target.value)} className="w-full bg-slate-950 border border-amber-500/40 rounded-xl px-3.5 py-2.5 text-sm text-white font-semibold">
-                  {challengeeAvailableNights.map(n => (
-                    <option key={n.id} value={n.id}>{n.label}</option>
-                  ))}
-                </select>
+                <label className="block text-xs font-bold uppercase text-[#E8B931] mb-2">1. Select Thursday Date</label>
+                {challengeeAvailableNights.length === 0 ? (
+                  <div className="bg-[#0A0E17] border border-slate-800 rounded-xl p-3 text-xs text-slate-400">
+                    No upcoming Thursday dates listed on this notice.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {challengeeAvailableNights.map(n => {
+                      const existingBooking = myBookedNightsMap[String(n.id)];
+                      const isBooked = Boolean(existingBooking);
+                      const isSelected = !isBooked && String(nightId) === String(n.id);
+                      return (
+                        <button
+                          key={n.id}
+                          type="button"
+                          disabled={isBooked}
+                          title={isBooked ? `Already booked on Table #${existingBooking.table_number} on ${n.label}` : `Select ${n.label}`}
+                          onClick={() => {
+                            if (isBooked) return;
+                            setFormError('');
+                            setNightId(n.id);
+                          }}
+                          className={`px-3 py-2 rounded-xl border text-xs font-bold transition flex items-center gap-2 ${
+                            isBooked
+                              ? 'bg-slate-900/70 border-slate-800 text-slate-500 cursor-not-allowed opacity-70'
+                              : isSelected
+                              ? 'bg-[#E8B931]/20 border-[#E8B931] text-[#E8B931] shadow-sm'
+                              : 'bg-[#0A0E17] border-slate-700 hover:border-slate-500 text-slate-200'
+                          }`}
+                        >
+                          <span>{n.label}</span>
+                          {isBooked && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-slate-800 text-amber-300/90 border border-slate-700">
+                              Already Booked (Table #{existingBooking.table_number})
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {allDatesAlreadyBooked && (
+                  <p className="text-[11px] text-amber-300 mt-2 font-semibold">
+                    🔒 You are already booked on every Thursday this member is available. Leave or cancel an existing table first to challenge them.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-bold uppercase text-slate-400 mb-1">2. Select Game System</label>
-                <select value={systemName} onChange={(e) => setSystemName(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white">
+                <select value={systemName} onChange={(e) => setSystemName(e.target.value)} className="w-full bg-[#0A0E17] border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white">
                   {(post.games || []).map((g, idx) => (
                     <option key={idx} value={g.systemName}>{g.systemName} (Their Factions: {g.factions})</option>
                   ))}
@@ -3021,13 +3310,18 @@
               </div>
               <div>
                 <label className="block text-xs font-bold uppercase text-slate-400 mb-1">3. Message / Points</label>
-                <input type="text" placeholder="e.g. Bringing 2000pts Orks!" value={notes} onChange={(e) => setNotes(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white" />
+                <input type="text" placeholder="e.g. Bringing 2000pts Orks!" value={notes} onChange={(e) => setNotes(e.target.value)} className="w-full bg-[#0A0E17] border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white" />
               </div>
             </div>
             <div className="flex justify-end gap-3 pt-3 border-t border-slate-800">
-              <button onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold">Cancel</button>
-              <button onClick={() => onSubmit({ post, nightId, systemId: matchedSys?.id, systemName, notes })} className="px-5 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold text-xs shadow-lg">
-                ⚔️ Send Challenge & Hold Table
+              <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold">Cancel</button>
+              <button
+                type="button"
+                disabled={submitting || !nightId || selectedAlreadyBooked}
+                onClick={handleChallengeSubmit}
+                className="px-5 py-2.5 rounded-xl bg-[#E8B931] hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-[#0A0E17] font-extrabold text-xs shadow-lg transition"
+              >
+                {submitting ? 'Sending Challenge...' : '⚔️ Send Challenge & Hold Table'}
               </button>
             </div>
           </div>
@@ -3387,7 +3681,8 @@
       onSignOut,
       onDeleteSelf,
       onGoToLfg,
-      onAddToCalendar
+      onAddToCalendar,
+      ticketsRefreshKey
     }) {
       const normalizeArmies = (list) => (
         Array.isArray(list)
@@ -3407,6 +3702,10 @@
       const [historyRows, setHistoryRows] = useState([]);
       const [historyLoading, setHistoryLoading] = useState(true);
       const [historyError, setHistoryError] = useState('');
+
+      const [myTickets, setMyTickets] = useState([]);
+      const [ticketsLoading, setTicketsLoading] = useState(true);
+      const [ticketsError, setTicketsError] = useState('');
 
       useEffect(() => {
         setRosterRows(normalizeArmies(user?.saved_armies));
@@ -3522,6 +3821,40 @@
       useEffect(() => {
         fetchMatchHistory();
       }, [user?.id, bookingsSnapshot]);
+
+      const fetchMyTickets = async () => {
+        if (!user?.id) return;
+        setTicketsLoading(true);
+        setTicketsError('');
+        const { data, error } = await supabase
+          .from('bug_reports')
+          .select('id, category, description, status, created_at, admin_reply, replied_at, is_public')
+          .eq('reporter_id', user.id)
+          .order('created_at', { ascending: false });
+        setTicketsLoading(false);
+        if (error) {
+          setTicketsError(error.message || 'Could not load your support tickets.');
+          return;
+        }
+        setMyTickets(data || []);
+      };
+
+      useEffect(() => {
+        fetchMyTickets();
+      }, [user?.id, ticketsRefreshKey]);
+
+      const formatTicketTimestamp = (iso) => {
+        if (!iso) return 'Just now';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso);
+        return d.toLocaleString('en-GB', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit'
+        });
+      };
 
       const { upcomingGames, pastGames } = useMemo(() => {
         const valid = (historyRows || []).filter(row => (
@@ -3858,6 +4191,98 @@
             </div>
           </div>
 
+          {/* CARD 2.5: PRIVATE MY SUPPORT TICKETS & COMMITTEE REPLIES */}
+          {(myTickets.length > 0 || ticketsError) && (
+            <div className="bg-[#131A29] border border-[#E8B931]/25 rounded-2xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                <div>
+                  <h3 className="text-base font-extrabold text-white flex flex-wrap items-center gap-2">
+                    <span>📬 My Support Tickets &amp; Replies</span>
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#E8B931]/15 border border-[#E8B931]/40 text-[#E8B931]">
+                      {myTickets.length} {myTickets.length === 1 ? 'Ticket' : 'Tickets'}
+                    </span>
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Private history of your bug reports, feature ideas, and Contact Us messages with Committee replies.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchMyTickets}
+                  disabled={ticketsLoading}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-200 font-bold text-xs transition"
+                >
+                  {ticketsLoading ? 'Refreshing...' : '🔄 Refresh'}
+                </button>
+              </div>
+
+              {ticketsError && (
+                <div className="bg-rose-950/40 border border-rose-700/60 rounded-xl p-3 text-xs text-rose-200">
+                  {ticketsError}
+                </div>
+              )}
+
+              <div className="space-y-3">
+                {myTickets.map(ticket => {
+                  const isResolved = ticket.status === 'resolved';
+                  return (
+                    <div
+                      key={ticket.id}
+                      className="bg-[#0A0E17] border border-slate-800 rounded-xl p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                            isResolved
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                          }`}>
+                            {isResolved ? '✅ Resolved' : '🟡 Open'}
+                          </span>
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[#0B4F9F]/20 text-sky-300 border border-[#0B4F9F]/40">
+                            {ticket.category || 'Bug / Something Broke'}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                            ticket.is_public
+                              ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+                              : 'bg-slate-900 text-slate-400 border-slate-700'
+                          }`}>
+                            {ticket.is_public ? '👁️ Public on Tracker' : '🔒 Private'}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-slate-400">
+                          {formatTicketTimestamp(ticket.created_at)}
+                        </span>
+                      </div>
+
+                      <p className="text-xs sm:text-sm text-slate-200 whitespace-pre-wrap leading-relaxed bg-[#131A29]/80 border border-slate-800/80 rounded-lg p-3">
+                        {ticket.description}
+                      </p>
+
+                      {ticket.admin_reply && (
+                        <div className="bg-[#E8B931]/10 border border-[#E8B931]/50 rounded-xl p-3.5 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-[#E8B931] text-[#0A0E17]">
+                              💬 Committee Reply
+                            </span>
+                            {ticket.replied_at && (
+                              <span className="text-[11px] text-[#E8B931]/80 font-medium">
+                                {formatTicketTimestamp(ticket.replied_at)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs sm:text-sm text-amber-50 whitespace-pre-wrap leading-relaxed pt-0.5">
+                            {ticket.admin_reply}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* CARD 3: PERSONAL MATCH HISTORY LOG */}
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
@@ -3970,6 +4395,115 @@
       );
     }
 
+    // --- COMPONENT: CLOUDFLARE TURNSTILE CAPTCHA WIDGET ---
+    function TurnstileWidget({ siteKey = TURNSTILE_SITE_KEY, theme = 'dark', resetSignal = 0, onVerify, onExpire, onError }) {
+      const containerRef = useRef(null);
+      const widgetIdRef = useRef(null);
+      const onVerifyRef = useRef(onVerify);
+      const onExpireRef = useRef(onExpire);
+      const onErrorRef = useRef(onError);
+      const [loadStatus, setLoadStatus] = useState('loading');
+
+      useEffect(() => {
+        onVerifyRef.current = onVerify;
+        onExpireRef.current = onExpire;
+        onErrorRef.current = onError;
+      }, [onVerify, onExpire, onError]);
+
+      useEffect(() => {
+        let cancelled = false;
+        let pollTimer = null;
+        let attempts = 0;
+
+        const renderWidget = () => {
+          if (cancelled || !containerRef.current || !window.turnstile) return false;
+          if (widgetIdRef.current !== null) return true;
+          try {
+            const id = window.turnstile.render(containerRef.current, {
+              sitekey: siteKey,
+              theme,
+              callback: (token) => {
+                if (onVerifyRef.current) onVerifyRef.current(token || '');
+              },
+              'expired-callback': () => {
+                if (onExpireRef.current) onExpireRef.current();
+              },
+              'error-callback': () => {
+                if (onErrorRef.current) onErrorRef.current();
+              },
+              'timeout-callback': () => {
+                if (onExpireRef.current) onExpireRef.current();
+              }
+            });
+            widgetIdRef.current = id;
+            setLoadStatus('ready');
+            return true;
+          } catch (_err) {
+            setLoadStatus('error');
+            if (onErrorRef.current) onErrorRef.current();
+            return true;
+          }
+        };
+
+        if (!renderWidget()) {
+          pollTimer = setInterval(() => {
+            attempts += 1;
+            if (renderWidget()) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            } else if (attempts >= 65) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+              if (!cancelled) {
+                setLoadStatus('error');
+                if (onErrorRef.current) onErrorRef.current();
+              }
+            }
+          }, 150);
+        }
+
+        return () => {
+          cancelled = true;
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          if (widgetIdRef.current !== null && window.turnstile) {
+            try {
+              window.turnstile.remove(widgetIdRef.current);
+            } catch (_err) {
+              // Ignore cleanup errors if container was already removed
+            }
+            widgetIdRef.current = null;
+          }
+        };
+      }, [siteKey, theme]);
+
+      useEffect(() => {
+        if (resetSignal > 0 && widgetIdRef.current !== null && window.turnstile) {
+          try {
+            window.turnstile.reset(widgetIdRef.current);
+          } catch (_err) {
+            // Ignore reset errors if widget is mid-unmount
+          }
+        }
+      }, [resetSignal]);
+
+      return (
+        <div className="flex flex-col items-center justify-center py-1">
+          <div ref={containerRef} className="min-h-[65px] flex items-center justify-center" />
+          {loadStatus === 'loading' && (
+            <span className="text-[11px] text-slate-500 mt-1">Loading human verification...</span>
+          )}
+          {loadStatus === 'error' && (
+            <span className="text-[11px] text-rose-300 mt-1 text-center">
+              Verification check could not load. Please disable ad/script blockers or refresh the page.
+            </span>
+          )}
+        </div>
+      );
+    }
+
     // --- COMPONENT: RETURNING MEMBER LOG IN MODAL ---
     function LoginModal({ onClose, onSwitchToSignUp, onLoginSuccess }) {
       const [email, setEmail] = useState('');
@@ -3979,6 +4513,13 @@
       const [discordLoading, setDiscordLoading] = useState(false);
       const [errorMsg, setErrorMsg] = useState('');
       const [resetSuccessMsg, setResetSuccessMsg] = useState('');
+      const [captchaToken, setCaptchaToken] = useState('');
+      const [captchaResetSignal, setCaptchaResetSignal] = useState(0);
+
+      const resetCaptcha = () => {
+        setCaptchaToken('');
+        setCaptchaResetSignal((prev) => prev + 1);
+      };
 
       const handleDiscordLogin = async () => {
         setErrorMsg('');
@@ -4001,32 +4542,43 @@
           setErrorMsg('Please enter both your email address and password.');
           return;
         }
-        setSubmitting(true);
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: trimmedEmail,
-          password
-        });
-        setSubmitting(false);
-
-        if (error) {
-          setErrorMsg(error.message);
+        if (!captchaToken) {
+          setErrorMsg('Please complete the human verification check before logging in.');
           return;
         }
+        setSubmitting(true);
+        try {
+          const { data, error } = await supabase.auth.signInWithPassword({
+            email: trimmedEmail,
+            password,
+            options: { captchaToken }
+          });
 
-        if (data?.user) {
-          onLoginSuccess(data.user);
+          if (error) {
+            setErrorMsg(error.message);
+            return;
+          }
+
+          if (data?.user) {
+            onLoginSuccess(data.user);
+          }
+        } finally {
+          setSubmitting(false);
+          resetCaptcha();
         }
       };
 
       const handleOpenResetView = () => {
         setErrorMsg('');
         setResetSuccessMsg('');
+        setCaptchaToken('');
         setIsResetView(true);
       };
 
       const handleBackToLogin = () => {
         setErrorMsg('');
         setResetSuccessMsg('');
+        setCaptchaToken('');
         setIsResetView(false);
       };
 
@@ -4039,24 +4591,33 @@
           setErrorMsg('Please enter your email address first so we can send you a password reset link.');
           return;
         }
-
-        setSubmitting(true);
-        const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
-          redirectTo: window.location.origin
-        });
-        setSubmitting(false);
-
-        if (error) {
-          setErrorMsg(error.message);
+        if (!captchaToken) {
+          setErrorMsg('Please complete the human verification check before requesting a password reset.');
           return;
         }
 
-        setResetSuccessMsg('Password reset link sent! Check your email inbox and click the link to set a new password.');
+        setSubmitting(true);
+        try {
+          const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
+            redirectTo: window.location.origin,
+            captchaToken
+          });
+
+          if (error) {
+            setErrorMsg(error.message);
+            return;
+          }
+
+          setResetSuccessMsg('Password reset link sent! Check your email inbox and click the link to set a new password.');
+        } finally {
+          setSubmitting(false);
+          resetCaptcha();
+        }
       };
 
       return (
         <div className="fixed inset-0 z-50 bg-[#0A0E17]/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-[#131A29] border border-[#E8B931]/25 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl relative">
+          <div className="bg-[#131A29] border border-[#E8B931]/25 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl relative max-h-[92vh] overflow-y-auto custom-scrollbar">
             <button onClick={onClose} aria-label="Close" className="absolute top-5 right-5 text-slate-400 hover:text-white text-sm">✕</button>
 
             <div className="flex justify-center pt-1">
@@ -4119,10 +4680,20 @@
                       />
                     </div>
 
+                    <TurnstileWidget
+                      key="reset-turnstile"
+                      siteKey={TURNSTILE_SITE_KEY}
+                      theme="dark"
+                      resetSignal={captchaResetSignal}
+                      onVerify={setCaptchaToken}
+                      onExpire={() => setCaptchaToken('')}
+                      onError={() => setCaptchaToken('')}
+                    />
+
                     <button
                       type="submit"
-                      disabled={submitting}
-                      className="w-full py-2.5 px-4 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-60 text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/25 transition"
+                      disabled={submitting || !captchaToken}
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/25 transition"
                     >
                       {submitting ? 'Sending Reset Link...' : 'Send Reset Link'}
                     </button>
@@ -4206,10 +4777,20 @@
                     />
                   </div>
 
+                  <TurnstileWidget
+                    key="login-turnstile"
+                    siteKey={TURNSTILE_SITE_KEY}
+                    theme="dark"
+                    resetSignal={captchaResetSignal}
+                    onVerify={setCaptchaToken}
+                    onExpire={() => setCaptchaToken('')}
+                    onError={() => setCaptchaToken('')}
+                  />
+
                   <button
                     type="submit"
-                    disabled={submitting || discordLoading}
-                    className="w-full py-2.5 px-4 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-60 text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/25 transition"
+                    disabled={submitting || discordLoading || !captchaToken}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-50 text-white font-bold text-sm shadow-lg shadow-[#0B4F9F]/25 transition"
                   >
                     {submitting ? 'Logging in...' : 'Log In'}
                   </button>
@@ -4346,7 +4927,14 @@
       const [discordLoading, setDiscordLoading] = useState(false);
       const [errorMsg, setErrorMsg] = useState('');
       const [confirmationMessage, setConfirmationMessage] = useState('');
+      const [captchaToken, setCaptchaToken] = useState('');
+      const [captchaResetSignal, setCaptchaResetSignal] = useState(0);
       const allRequiredConsentsTicked = termsAccepted && codeOfConductAccepted;
+
+      const resetCaptcha = () => {
+        setCaptchaToken('');
+        setCaptchaResetSignal((prev) => prev + 1);
+      };
 
       const handleDiscordSignUp = async () => {
         setErrorMsg('');
@@ -4403,6 +4991,10 @@
           setErrorMsg('Password must be at least 6 characters long.');
           return;
         }
+        if (!captchaToken) {
+          setErrorMsg('Please complete the human verification check before creating your account.');
+          return;
+        }
 
         const normalizedDiscord = trimmedDiscord
           ? (trimmedDiscord.startsWith('@') ? trimmedDiscord : `@${trimmedDiscord}`)
@@ -4414,7 +5006,8 @@
         try {
           const { data: signUpData, error: signUpError } = await supabase.auth.signUp({
             email: trimmedEmail,
-            password
+            password,
+            options: { captchaToken }
           });
 
           if (signUpError) {
@@ -4463,6 +5056,7 @@
         } finally {
           isSigningUpRef.current = false;
           setSubmitting(false);
+          resetCaptcha();
         }
       };
 
@@ -4670,13 +5264,23 @@
                     Your email and password are stored strictly in Supabase&apos;s encrypted auth service and never saved in public club tables.
                   </p>
 
+                  <TurnstileWidget
+                    key="signup-turnstile"
+                    siteKey={TURNSTILE_SITE_KEY}
+                    theme="dark"
+                    resetSignal={captchaResetSignal}
+                    onVerify={setCaptchaToken}
+                    onExpire={() => setCaptchaToken('')}
+                    onError={() => setCaptchaToken('')}
+                  />
+
                   <div className="flex items-center justify-end gap-3 pt-1">
                     <button type="button" onClick={onClose} className="px-4 py-2 text-slate-400 hover:text-white font-semibold">
                       Cancel
                     </button>
                     <button
                       type="submit"
-                      disabled={submitting || discordLoading || !allRequiredConsentsTicked}
+                      disabled={submitting || discordLoading || !allRequiredConsentsTicked || !captchaToken}
                       className="px-5 py-2.5 rounded-xl bg-[#0B4F9F] hover:bg-[#1464C4] disabled:opacity-50 text-white font-bold shadow-lg shadow-[#0B4F9F]/25 transition"
                     >
                       {submitting ? 'Creating Account...' : 'Create Member Account'}
@@ -4964,12 +5568,17 @@
       bugReportsLoading,
       onRefreshBugReports,
       onUpdateBugReportStatus,
+      onSaveBugReportReply,
+      onToggleBugReportPublic,
       onDeleteBugReport,
       onNotify,
       onRefresh
     }) {
       const [adminSubTab, setAdminSubTab] = useState('venue'); // 'venue' | 'members' | 'systems' | 'bugs'
       const [bugFilterStatus, setBugFilterStatus] = useState('all'); // 'all' | 'open' | 'resolved'
+      const [replyDrafts, setReplyDrafts] = useState({});
+      const [savingReplyId, setSavingReplyId] = useState(null);
+      const [togglingPublicId, setTogglingPublicId] = useState(null);
       const [memberSearch, setMemberSearch] = useState('');
       const [contactEmailModal, setContactEmailModal] = useState(null); // { memberName, email }
       const [loadingEmailId, setLoadingEmailId] = useState(null);
@@ -6234,12 +6843,19 @@
                   <div className="space-y-3">
                     {filteredReports.map(report => {
                       const isResolved = report.status === 'resolved';
+                      const isPublic = Boolean(report.is_public);
+                      const draftValue = Object.prototype.hasOwnProperty.call(replyDrafts, report.id)
+                        ? replyDrafts[report.id]
+                        : (report.admin_reply || '');
+                      const isSavingThisReply = savingReplyId === report.id;
+                      const isTogglingThisPublic = togglingPublicId === report.id;
+
                       return (
                         <div
                           key={report.id}
                           className={`rounded-xl border p-4 space-y-3 transition ${
                             isResolved
-                              ? 'bg-slate-950/50 border-slate-800/80 opacity-85'
+                              ? 'bg-slate-950/50 border-slate-800/80 opacity-90'
                               : 'bg-slate-950 border-slate-800'
                           }`}
                         >
@@ -6255,6 +6871,13 @@
                                 </span>
                                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
                                   {report.category || 'Bug / Something Broke'}
+                                </span>
+                                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                                  isPublic
+                                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                                    : 'bg-slate-900 text-slate-400 border-slate-700'
+                                }`}>
+                                  {isPublic ? '👁️ Public on Tracker' : '🔒 Private'}
                                 </span>
                                 <span className="text-[11px] text-slate-400">
                                   {formatReportDate(report.created_at)}
@@ -6297,6 +6920,84 @@
                           <p className="text-xs sm:text-sm text-slate-100 whitespace-pre-wrap leading-relaxed bg-slate-900/90 border border-slate-800/80 rounded-lg p-3">
                             {report.description}
                           </p>
+
+                          {/* Existing Saved Committee Reply */}
+                          {report.admin_reply && (
+                            <div className="bg-[#E8B931]/10 border border-[#E8B931]/50 rounded-xl p-3 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-extrabold text-[#E8B931] uppercase tracking-wide">
+                                  💬 Saved Committee Reply
+                                </span>
+                                {report.replied_at && (
+                                  <span className="text-[11px] text-[#E8B931]/75">
+                                    Updated {formatReportDate(report.replied_at)}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-amber-50 whitespace-pre-wrap leading-relaxed">
+                                {report.admin_reply}
+                              </p>
+                            </div>
+                          )}
+
+                          {/* Admin Reply Editor & Public/Private Visibility Toggle */}
+                          <div className="bg-[#131A29]/80 border border-slate-800 rounded-xl p-3 space-y-2.5">
+                            <label className="block text-[11px] font-bold uppercase tracking-wide text-slate-400">
+                              💬 Reply / Update Note
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={draftValue}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setReplyDrafts(prev => ({ ...prev, [report.id]: val }));
+                              }}
+                              placeholder="Write a reply for the member (or a public status update if published to the Known Issues tracker)..."
+                              className="w-full bg-[#0A0E17] border border-slate-700 focus:border-[#E8B931] outline-none rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 resize-y"
+                            />
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                              <label className="inline-flex items-center gap-2 cursor-pointer select-none text-xs text-slate-300">
+                                <input
+                                  type="checkbox"
+                                  checked={isPublic}
+                                  disabled={isTogglingThisPublic}
+                                  onChange={async (e) => {
+                                    const nextChecked = e.target.checked;
+                                    setTogglingPublicId(report.id);
+                                    await onToggleBugReportPublic(report, nextChecked);
+                                    setTogglingPublicId(null);
+                                  }}
+                                  className="accent-[#E8B931] w-4 h-4 rounded"
+                                />
+                                <span className="font-semibold">
+                                  {isPublic ? '👁️ Public on Tracker' : '🔒 Private'}
+                                </span>
+                                <span className="text-[11px] text-slate-500">
+                                  (Toggle Public on Tracker / Private)
+                                </span>
+                              </label>
+
+                              <button
+                                type="button"
+                                disabled={isSavingThisReply}
+                                onClick={async () => {
+                                  setSavingReplyId(report.id);
+                                  const res = await onSaveBugReportReply(report, draftValue);
+                                  setSavingReplyId(null);
+                                  if (res?.ok) {
+                                    setReplyDrafts(prev => {
+                                      const next = { ...prev };
+                                      delete next[report.id];
+                                      return next;
+                                    });
+                                  }
+                                }}
+                                className="px-3.5 py-1.5 rounded-lg bg-[#E8B931] hover:bg-amber-400 disabled:opacity-60 text-[#0A0E17] text-xs font-extrabold shadow transition shrink-0"
+                              >
+                                {isSavingThisReply ? 'Saving...' : '💾 Save Reply'}
+                              </button>
+                            </div>
+                          </div>
 
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-400 pt-1">
                             <div>
@@ -6366,13 +7067,56 @@
       );
     }
 
-    // --- COMPONENT: REPORT A BUG / FEEDBACK MODAL ---
+    // --- COMPONENT: REPORT A BUG / FEEDBACK MODAL (WITH PUBLIC KNOWN ISSUES TRACKER) ---
     function BugReportModal({ currentUser, activeTab, selectedNightLabel, onClose, onSubmit }) {
       const [category, setCategory] = useState('Bug / Something Broke');
       const [description, setDescription] = useState('');
       const [reporterName, setReporterName] = useState(currentUser?.display_name || '');
       const [submitting, setSubmitting] = useState(false);
       const [errorMsg, setErrorMsg] = useState('');
+
+      const [knownIssues, setKnownIssues] = useState([]);
+      const [knownIssuesLoading, setKnownIssuesLoading] = useState(true);
+      const [knownIssuesOpen, setKnownIssuesOpen] = useState(true);
+      const [knownFilter, setKnownFilter] = useState('all'); // 'all' | 'open' | 'resolved'
+
+      useEffect(() => {
+        let cancelled = false;
+        const loadPublicIssues = async () => {
+          setKnownIssuesLoading(true);
+          const { data, error } = await supabase
+            .from('bug_reports')
+            .select('id, category, description, status, created_at, admin_reply, replied_at')
+            .eq('is_public', true)
+            .order('created_at', { ascending: false })
+            .limit(25);
+          if (cancelled) return;
+          setKnownIssuesLoading(false);
+          if (!error && Array.isArray(data)) {
+            setKnownIssues(data);
+            if (data.length === 0) {
+              setKnownIssuesOpen(false);
+            }
+          }
+        };
+        loadPublicIssues();
+        return () => {
+          cancelled = true;
+        };
+      }, []);
+
+      const filteredKnownIssues = useMemo(() => {
+        if (knownFilter === 'open') return knownIssues.filter(i => i.status !== 'resolved');
+        if (knownFilter === 'resolved') return knownIssues.filter(i => i.status === 'resolved');
+        return knownIssues;
+      }, [knownIssues, knownFilter]);
+
+      const formatPublicDate = (iso) => {
+        if (!iso) return '';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return '';
+        return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+      };
 
       const handleSubmit = async (e) => {
         e.preventDefault();
@@ -6394,13 +7138,13 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
+        <div className="fixed inset-0 z-50 bg-[#0A0E17]/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#131A29] border border-[#E8B931]/25 rounded-2xl max-w-xl w-full p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
             <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
               <div>
                 <h3 className="text-lg font-bold text-white">🐞 Report a Bug / Feedback</h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Spot something broken or have an idea for the club app? Send it straight to the committee.
+                  Spot something broken or have an idea for the club app? Check Known Issues below or send a new report to the committee.
                 </p>
               </div>
               <button
@@ -6411,6 +7155,127 @@
               >
                 ✕
               </button>
+            </div>
+
+            {/* COLLAPSIBLE PUBLIC KNOWN ISSUES & RECENT FIXES BOARD */}
+            <div className="bg-[#0A0E17] border border-slate-800 rounded-xl overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setKnownIssuesOpen(prev => !prev)}
+                className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-slate-900/60 transition"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-extrabold text-white">🛠️ Known Issues &amp; Recent Fixes</span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#E8B931]/15 border border-[#E8B931]/40 text-[#E8B931]">
+                    {knownIssuesLoading ? '...' : knownIssues.length}
+                  </span>
+                </div>
+                <span className="text-xs text-slate-400 font-bold shrink-0">
+                  {knownIssuesOpen ? '▲ Hide' : '▼ Show'}
+                </span>
+              </button>
+
+              {knownIssuesOpen && (
+                <div className="px-4 pb-4 pt-1 border-t border-slate-800/80 space-y-3">
+                  {knownIssuesLoading ? (
+                    <div className="text-xs text-slate-400 py-3 text-center">
+                      Loading public tracker...
+                    </div>
+                  ) : knownIssues.length === 0 ? (
+                    <div className="text-xs text-slate-400 py-3 text-center">
+                      No public known issues or recent fixes posted yet.
+                    </div>
+                  ) : (
+                    <React.Fragment>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] text-slate-400">
+                          Check if your issue is already listed before submitting a duplicate.
+                        </span>
+                        <div className="inline-flex bg-[#131A29] border border-slate-800 rounded-lg p-0.5 text-[11px]">
+                          {[
+                            { key: 'all', label: `All (${knownIssues.length})` },
+                            { key: 'open', label: `Open (${knownIssues.filter(i => i.status !== 'resolved').length})` },
+                            { key: 'resolved', label: `Resolved (${knownIssues.filter(i => i.status === 'resolved').length})` }
+                          ].map(opt => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => setKnownFilter(opt.key)}
+                              className={`px-2 py-0.5 rounded font-bold transition ${
+                                knownFilter === opt.key
+                                  ? 'bg-slate-800 text-[#E8B931]'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5 max-h-56 overflow-y-auto custom-scrollbar pr-1">
+                        {filteredKnownIssues.length === 0 ? (
+                          <div className="text-xs text-slate-500 py-3 text-center">
+                            No items match this filter.
+                          </div>
+                        ) : (
+                          filteredKnownIssues.map(item => {
+                            const isResolved = item.status === 'resolved';
+                            return (
+                              <div
+                                key={item.id}
+                                className="bg-[#131A29] border border-slate-800 rounded-lg p-3 space-y-2"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                      isResolved
+                                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                        : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                    }`}>
+                                      {isResolved ? '✅ Resolved' : '🟡 Open'}
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                                      {item.category || 'Bug / Something Broke'}
+                                    </span>
+                                  </div>
+                                  {item.created_at && (
+                                    <span className="text-[10px] text-slate-500">
+                                      {formatPublicDate(item.created_at)}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                                  {item.description}
+                                </p>
+
+                                {item.admin_reply && (
+                                  <div className="bg-[#E8B931]/10 border border-[#E8B931]/45 rounded-lg px-3 py-2 space-y-1">
+                                    <div className="flex flex-wrap items-center justify-between gap-1">
+                                      <span className="text-[10px] font-extrabold text-[#E8B931] uppercase tracking-wide">
+                                        💬 Committee Update
+                                      </span>
+                                      {item.replied_at && (
+                                        <span className="text-[10px] text-[#E8B931]/75">
+                                          {formatPublicDate(item.replied_at)}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-[11px] text-amber-50 whitespace-pre-wrap leading-relaxed">
+                                      {item.admin_reply}
+                                    </p>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </React.Fragment>
+                  )}
+                </div>
+              )}
             </div>
 
             {errorMsg && (
@@ -6425,7 +7290,7 @@
                 <select
                   value={category}
                   onChange={(e) => setCategory(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white focus:border-amber-500 outline-none"
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white focus:border-[#E8B931] outline-none"
                 >
                   <option value="Bug / Something Broke">Bug / Something Broke</option>
                   <option value="Mobile Layout Issue">Mobile Layout Issue</option>
@@ -6444,7 +7309,7 @@
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="Tell us what happened, what you clicked, or what feature would help..."
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:border-amber-500 outline-none resize-y"
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[#E8B931] outline-none resize-y"
                 />
               </div>
 
@@ -6457,11 +7322,11 @@
                   value={reporterName}
                   onChange={(e) => setReporterName(e.target.value)}
                   placeholder="e.g., Alex or @alex_40k (leave blank to submit anonymously)"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:border-amber-500 outline-none"
+                  className="w-full bg-[#0A0E17] border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[#E8B931] outline-none"
                 />
               </div>
 
-              <div className="bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 text-[11px] text-slate-400">
+              <div className="bg-[#0A0E17]/70 border border-slate-800 rounded-xl px-3 py-2 text-[11px] text-slate-400">
                 <span className="font-semibold text-slate-300">Auto-attached context: </span>
                 Tab: {activeTab} | Night: {selectedNightLabel}
               </div>
@@ -6477,7 +7342,7 @@
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow-lg shadow-amber-500/20 transition disabled:opacity-50"
+                  className="px-5 py-2 rounded-xl bg-[#E8B931] hover:bg-amber-400 text-[#0A0E17] text-xs font-extrabold shadow-lg shadow-[#E8B931]/20 transition disabled:opacity-50"
                 >
                   {submitting ? 'Submitting...' : '🐞 Send Report'}
                 </button>
